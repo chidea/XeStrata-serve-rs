@@ -15,8 +15,8 @@ source of truth for text behavior.
 ## Build
 
 ```sh
-memcap-run cargo build        # one cargo at a time (XeStrata AGENTS.md)
-memcap-run cargo test         # unit + golden tests for the pure helpers
+cargo build --release  # one cargo at a time (XeStrata AGENTS.md)
+cargo test             # unit + golden tests for the pure helpers
 ```
 
 The binary lands in the shared cargo target dir (`cargo config get
@@ -123,7 +123,7 @@ Implemented routes, as registered in `src/routes.rs`:
 ## Testing
 
 ```sh
-memcap-run cargo test                    # unit + golden_parser/messages/template/tokenizer/phase_ids
+cargo test                    # unit + golden_parser/messages/template/tokenizer/phase_ids
 python3 test_multi_turn.py [tokenizer-dir]   # multi-turn chat-template consistency (real template
                                              # by default: ../XeStrata-data/packs/iq3_s/tokenizer; --fake for hermetic)
 python3 test_pyoracle.py [tokenizer-dir]     # replays the parent repo's serve/test_*.py parser
