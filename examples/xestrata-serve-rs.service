@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# Example user unit (install: systemctl --user enable --now xestrata-serve-rs.service).
+# Install with `systemd-run --user --scope`-style memory caps only if the box hosts the
+# resident engine too (XeStrata AGENTS.md: one cargo/GPU workload at a time).
+
+[Unit]
+Description=xestrata-serve-rs (Rust axum front end for xestrata-engine --serve)
+After=network.target
+
+[Service]
+# WorkingDirectory pins the engine's CWD (the config's "cwd", server.py:5415):
+# the relative --tokenizer default 'pack/full/tokenizer' and the template's
+# 'chat_template.jinja' resolve against the XeStrata engine path.
+WorkingDirectory=/home/USER/tools/XeStrata
+
+# The engine child loads libsycl.so.9 from the project's intel/llvm build
+# (.tools/intel-llvm/install/lib). oneAPI's /opt/intel/oneapi/... libsycl is a
+# different build: loading it hangs the engine at the first GPU operation with
+# no error line (src/engine.rs:79, src/main.rs:226-247 'lib_dirs'). The config's
+# "lib_dirs" key does the same prepending; set it explicitly when running
+# without a --config file.
+Environment="LD_LIBRARY_PATH=/home/USER/tools/XeStrata/.tools/intel-llvm/install/lib"
+
+ExecStart=/home/USER/.cargo-target/release/xestrata-serve-rs --config /home/USER/tools/XeStrata-data/records/xestrata-iq3_s.json
+Restart=on-failure
+RestartSec=5
+
+# Graceful shutdown: SIGINT triggers the HTTP shutdown + QUIT/SIGTERM engine
+# order (10 s grace, then kill), like line_process.py. Give it room.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

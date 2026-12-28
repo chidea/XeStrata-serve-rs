@@ -55,6 +55,27 @@ usage: xestrata-serve-rs [-h] [--config FILE] [options] -- [engine args...]
 - Ctrl-C: graceful HTTP shutdown, then `QUIT`/SIGTERM the engine (10 s grace,
   then kill) — the same order as `line_process.py`.
 
+### Running under systemd
+
+`examples/xestrata-serve-rs.service` is a user-unit template. Two lines matter:
+
+- `Environment="LD_LIBRARY_PATH=..."` — the engine child must load
+  `libsycl.so.9` from the project's intel/llvm build
+  (`<XeStrata>/.tools/intel-llvm/install/lib`); oneAPI's
+  `/opt/intel/oneapi/compiler/latest/lib` ships a different `libsycl.so.9`,
+  and loading it hangs the engine at the first GPU operation with no error
+  line. A `--config` file's `"lib_dirs"` key does the same prepending
+  (`src/main.rs:226-247`); the explicit `Environment=` line is needed when
+  running without a config.
+- `WorkingDirectory=/home/USER/tools/XeStrata` — pins the engine's CWD (the
+  config's `"cwd"`, `server.py:5415`) so the relative `--tokenizer` default
+  `pack/full/tokenizer` and the tokenizer dir's `chat_template.jinja` resolve
+  against the XeStrata engine path.
+
+```sh
+systemctl --user enable --now xestrata-serve-rs.service
+```
+
 ## Endpoints (parity with serve/server.py)
 
 Implemented routes, as registered in `src/routes.rs`:
