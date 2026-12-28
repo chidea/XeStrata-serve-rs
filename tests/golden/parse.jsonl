@@ -1,0 +1,13 @@
+{"op": "parse_open", "thinking": true}	{"id": 1}
+{"op": "parse_tokens", "id": 1, "ids": [248068, 19290, 286, 220, 588, 248069, 11483, 220, 8944]}	{"events": [{"kind": "reasoning", "text": "<think>reasoning one"}, {"kind": "content", "text": "final answer"}]}
+{"op": "parse_finish", "id": 1, "reason": "stop"}	{"events": []}
+{"op": "parse_open", "thinking": false}	{"id": 2}
+{"op": "parse_tokens", "id": 2, "ids": [20139, 220, 1272, 220, 3138]}	{"events": [{"kind": "content", "text": "plain text only"}]}
+{"op": "parse_finish", "id": 2, "reason": "stop"}	{"events": []}
+{"op": "parse_open", "thinking": true, "tools": [{"name": "get_weather"}]}	{"id": 3}
+{"op": "parse_tokens", "id": 3, "ids": [248058, 447, 67017, 248059]}	{"events": [{"kind": "reasoning", "text": "<tool_call>get_weather</tool_call>"}]}
+{"op": "parse_finish", "id": 3, "reason": "stop"}	{"events": []}
+{"op": "parse_open", "thinking": true}	{"id": 4}
+{"op": "parse_tokens", "id": 4, "ids": [248068, 35778, 220, 64, 220, 58523]}	{"events": [{"kind": "reasoning", "text": "<think>half a thought"}]}
+{"op": "parse_finish", "id": 4, "reason": "length"}	{"events": []}
+{"op": "parse_tokens", "id": 999, "ids": [1]}	{"error": "KeyError: 999"}

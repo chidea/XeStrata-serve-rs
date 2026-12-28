@@ -1,0 +1,18 @@
+# cargo build output (the workspace may pin a shared target dir via ~/.cargo/config.toml)
+/target
+/debug
+
+# build/test droppings
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt
+
+# Python test harnesses (test_multi_turn.py, test_pyoracle.py, pyoracle/)
+__pycache__/
+*.pyc
+.venv/
+
+# editor / OS noise
+*.swp
+.DS_Store

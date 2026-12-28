@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+[package]
+name = "xestrata-serve-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust axum front end for the xestrata-engine --serve line protocol: a replaceable option for serve/server.py"
+license = "LGPL-3.0-or-later"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "signal", "sync", "fs"] }
+tokio-stream = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+minijinja = { version = "2", features = ["custom_syntax", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+regex = "1"
+fancy-regex = "0.16"
+unicode-normalization = "0.1"
+indexmap = "2"
+ureq = { version = "2", features = ["json"] }
+mime = "0.3"
+jiter = { version = "0.21.0", features = ["serde"] }
+
+[dev-dependencies]
+simd-json = "0.19.0"
+sonic-rs = "0.5.12"
+tower = "0.5"

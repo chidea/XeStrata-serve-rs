@@ -1,0 +1,26 @@
+{"messages": [{"role": "user", "content": "hi"}]}	{"messages": [{"role": "user", "content": "hi"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}	{"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}], "tools": [{"name": "f", "parameters": {}}], "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "a", "thinking": "t"}]}	{"messages": [{"role": "assistant", "content": "a"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "a", "reasoning_content": "legacy"}]}	{"messages": [{"role": "assistant", "content": "a", "reasoning_content": "legacy"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "a", "thinking_signature": "sig"}]}	{"messages": [{"role": "assistant", "content": "a"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]}]}	{"messages": [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {"a": 1}}}]}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "tool", "tool_call_id": "c1", "name": "f", "content": "ok"}]}	{"messages": [{"role": "tool", "content": "ok"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}]}	{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image", "source": "data:image/png;base64,AAA"}]}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "thinking_budget": 100}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "high"}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {"reasoning_effort": "high"}}
+{"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "enabled", "budget_tokens": 50}}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "disabled"}}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "custom", "custom": {"name": "c"}}]}	{"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "c", "description": "", "parameters": {"type": "object", "required": ["input"], "properties": {"input": {"type": "string", "description": "the raw input"}}}}], "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "namespace", "namespace": {"name": "ns"}, "tools": [{"type": "function", "function": {"name": "f"}}]}]}	{"error": "tools[0] has no name: each tool must be {\"type\": \"function\", \"function\": {\"name\": ..., \"parameters\": {...}}}", "bad_request": true}
+{"messages": [{"role": "user", "content": 5}]}	{"error": "'int' object is not iterable", "bad_request": true}
+{"messages": [{"role": "user"}]}	{"messages": [{"role": "user", "content": ""}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "bogus", "content": "x"}]}	{"messages": [{"role": "bogus", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "x", "thinking": 3}]}	{"messages": [{"role": "assistant", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "tool", "content": "x"}]}	{"messages": [{"role": "tool", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}	{"messages": [{"role": "user", "content": [{"type": "image", "source": ""}]}], "tools": null, "kwargs": {}}
+{"messages": "not a list"}	{"error": "messages must be a list of objects (a string was sent that is not JSON)", "bad_request": true}
+{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]}	{"messages": [{"role": "user", "content": "ab"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "tools": "not a list"}	{"error": "tools must be a list of tool objects, each {\"type\": \"function\", \"function\": {\"name\": ..., \"parameters\": {...}}}", "bad_request": true}
+{"messages": [{"role": "user", "content": "x"}], "thinking": "yes"}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "user", "content": "x"}], "thinking_budget": "big"}	{"messages": [{"role": "user", "content": "x"}], "tools": null, "kwargs": {}}
+{"messages": [{"role": "assistant", "content": "x", "thinking": "t", "thinking_signature": 7}]}	{"messages": [{"role": "assistant", "content": "x"}], "tools": null, "kwargs": {}}

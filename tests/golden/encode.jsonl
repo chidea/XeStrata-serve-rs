@@ -1,0 +1,4 @@
+{"op": "encode", "text": "hello world"}	{"ids": [14556, 1814]}
+{"op": "encode", "text": "<|im_start|>user\nhi<|im_end|>", "parse_special": false}	{"ids": [27, 91, 316, 4747, 91, 29, 846, 198, 5834, 27, 91, 316, 6018, 91, 29]}
+{"op": "encode", "text": "日本語 🎉 emoji café", "parse_special": true}	{"ids": [247359, 10838, 236, 231, 40958, 50203]}
+{"op": "encode", "text": "  leading and trailing  ", "parse_special": true}	{"ids": [220, 6187, 321, 26849, 256]}

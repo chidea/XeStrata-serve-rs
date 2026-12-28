@@ -1,0 +1,2 @@
+{"op": "decode", "ids": [1, 2, 3]}	{"text": "\"#$"}
+{"op": "decode", "ids": [99999999]}	{"error": "tokens: an id outside the model's vocabulary", "bad_request": true}
