@@ -108,8 +108,6 @@ Implemented routes, as registered in `src/routes.rs`:
   `SAVE`/`RESTORE`, `HELPER`, and the engine `LP` lines (the `logprobs`/
   `top_logprobs` request keys are forwarded, but no `logprobs` object is
   returned). `GENI` embeddings are used by the vision chat path.
-- `system_fingerprint` is `fp_` + a 12-hex FNV-1a digest of `version|model`
-  (shape-identical to server.py:10655's `fp_` + sha256[:12], not bit-equal).
 - One generation in flight (single engine lock), like the non-batch path of
   server.py; `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
 - `sampling_keys` emits the full oracle list (temperature, top_p, top_k 0..64

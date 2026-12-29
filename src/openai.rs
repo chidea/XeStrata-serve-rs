@@ -5,9 +5,10 @@
 //! Mirrors serve/server.py: `sampling_keys` (server.py:2176-2347), `api_error_body`
 //! (server.py:11045), `stop_strings` (server.py:5835), `max limit = max_completion_tokens ||
 //! max_tokens` (negative = the rest), ids `cmpl-`/`chatcmpl-` + uuid hex[:24], and
-//! `system_fingerprint` (server.py:9874).
+//! `system_fingerprint` (server.py:10655).
 
 use serde_json::{json, Value};
+use sha2::Digest;
 use uuid::Uuid;
 
 pub fn new_id(prefix: &str) -> String {
@@ -25,13 +26,12 @@ pub fn now_unix() -> i64 {
 /// `system_fingerprint` (server.py:9874): names the engine build and the model, so it changes
 /// when either does. (Python hashes sha256; a stable 12-hex digest is what the field promises.)
 pub fn system_fingerprint(version: Option<&str>, model: &str) -> String {
+    // `"fp_" + hashlib.sha256(f"{version}|{model}".encode()).hexdigest()[:12]` (:10656-10658):
+    // bit-equal to the oracle, so a client that saw `serve/server.py` sees the same id here.
     let input = format!("{}|{}", version.unwrap_or(""), model);
-    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a 64: stable, changes with either input
-    for b in input.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("fp_{}", &format!("{h:016x}")[..12])
+    let digest = sha2::Sha256::digest(input);
+    let hex = format!("{digest:x}");
+    format!("fp_{}", &hex[..12])
 }
 
 /// `StrataEngine.sampling_keys` (server.py:2176-2347): the ` GEN` line's key string for a
