@@ -57,6 +57,16 @@ fn arg_str(v: Option<&Value>) -> Option<String> {
 fn str_of(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or("").to_string()
 }
+/// `vision_label` (`:3799-3803`): the config's reader in the person's words.
+fn vision_label(v: &serde_json::Map<String, Value>) -> String {
+    if v.get("mode").and_then(Value::as_str) == Some("dynamic") {
+        "the dynamic GPU encoder".into()
+    } else if truthy(v.get("gpu")) {
+        "the GPU encoder".into()
+    } else {
+        "the CPU encoder".into()
+    }
+}
 
 /// `Vision.token_limit` (`:4059`): the config's `max_tokens` when it is a positive
 /// integer, else `0` (the reader's own default).
@@ -320,6 +330,13 @@ pub struct Vision {
     floor: i64,
     ready_s: f64,
     encode_s: f64,
+    /// `self.label` (`:3895`): `vision_label` (`:3799-3803`) — which reader the config
+    /// names, in the person's words (the About's "on the GPU, up to N tokens").
+    label: String,
+    /// `self.timeouts` (`:3919`, `:4650`): how often an `ENC` wait timed out.
+    timeouts: u64,
+    /// `self.restarts` (`:3920`, `:4610`): how often `_needs_restart` respawned the reader.
+    restarts: u64,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     lines: Option<mpsc::UnboundedReceiver<String>>,
@@ -367,6 +384,9 @@ impl Vision {
             floor: token_floor(v, gpu, limit),
             ready_s: timeout_env("VISION_READY_S", 600.0),
             encode_s: timeout_env("VISION_ENCODE_S", 300.0),
+            label: vision_label(v),
+            timeouts: 0,
+            restarts: 0,
             child: None,
             stdin: None,
             lines: None,
@@ -433,6 +453,35 @@ impl Vision {
         (extras, note)
     }
 
+    /// `reader_kind()` (`:4367-4375`): the active picture reader kind — `"gpu"` when the
+    /// section names a card, else `"cpu"` (the port has no GPU -> CPU fallback, so the
+    /// configured kind is the active kind).
+    pub fn reader_kind(&self) -> &'static str {
+        if self.gpu {
+            "gpu"
+        } else {
+            "cpu"
+        }
+    }
+
+    /// `self.label` (`:3895`), `self.timeouts` (`:3919`), `self.restarts` (`:3920`) and
+    /// `self.dead` (`:4614`): the About's and `/v1/status`'s encoder facts.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn timeouts(&self) -> u64 {
+        self.timeouts
+    }
+
+    pub fn restarts(&self) -> u64 {
+        self.restarts
+    }
+
+    pub fn dead(&self) -> Option<&str> {
+        self.dead.as_deref()
+    }
+
     /// `_cache_key` (`:4400-4404`): `{sha256[:32]}-{eff_max}-{eff_min}-{kind}`, `kind`
     /// being `reader_kind()` (`:4099-4102`) — `"gpu"` when the section names a card,
     /// else `"cpu"`. The normalized bytes stay in memory (`:4473`);
@@ -463,7 +512,9 @@ impl Vision {
         self.ensure_dir();
         if self.needs_restart {
             // `:4609-4613`: a failed restart answers `images are unavailable: {dead}`
-            // (`start()` already wraps its own reason with that prefix).
+            // (`start()` already wraps its own reason with that prefix); `:4610` counts
+            // the respawn.
+            self.restarts += 1;
             self.start().await?;
         }
         if let Some(why) = &self.dead {
@@ -540,8 +591,10 @@ impl Vision {
                     "the vision encoder did not answer within {} s",
                     self.encode_s as i64
                 ));
-                // `:4657-4658`: the timeout is the one dead reason the next request
-                // restarts the reader for instead of failing forever.
+                // `:4650`: the ENC wait counted; `:4657-4658`: the timeout is the one
+                // dead reason the next request restarts the reader for instead of
+                // failing forever.
+                self.timeouts += 1;
                 self.needs_restart = true;
                 Err(format!(
                     "the image could not be read: {}",
@@ -724,7 +777,7 @@ impl Vision {
         Ok(())
     }
 
-    fn max_tokens(&self) -> i64 {
+    pub fn max_tokens(&self) -> i64 {
         // `token_limit` is read from the config at `from_config`; kept on the instance
         // only through the section it came from.
         self.limit
@@ -930,6 +983,9 @@ mod tests {
             mmproj: "".into(),
             model: "".into(),
             dir,
+            label: "the CPU encoder".into(),
+            timeouts: 0,
+            restarts: 0,
             limit: 0,
             floor: 512,
             ready_s: 0.2,
@@ -973,6 +1029,9 @@ mod tests {
             mmproj: "".into(),
             model: "".into(),
             dir: std::env::temp_dir(),
+            label: "the CPU encoder".into(),
+            timeouts: 0,
+            restarts: 0,
             limit: 0,
             floor: 512,
             ready_s: 1.0,

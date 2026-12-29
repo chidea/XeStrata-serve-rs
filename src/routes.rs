@@ -596,13 +596,41 @@ async fn not_found(req: Request) -> Response {
     )
 }
 
+/// `has_vision()` (`:6782-6785`): a separate vision encoder, or the in-process engine
+/// reporting `images=1` in its `INFO` facts.
+fn has_vision(st: &AppState, info: &serde_json::Map<String, Value>) -> bool {
+    st.vision.is_some() || info.get("images").and_then(Value::as_i64) == Some(1)
+}
+
+/// `v1_status`'s vision block (`:8003-8004`, `:8021-8023`): `available` is the live
+/// encoder (present and not dead), `enabled` also covers a reader that failed to start
+/// (`vision_error`, unported here), `error` its dead reason, `encoder` its label.
+async fn vision_status(st: &AppState) -> Value {
+    let Some(m) = st.vision.as_ref() else {
+        return json!({"enabled": false, "available": false, "error": null,
+                      "encoder": null, "fallback": null});
+    };
+    let v = m.lock().await;
+    let images = v.dead().is_none();
+    let error = v.dead().map(|s| json!(s)).unwrap_or(Value::Null);
+    json!({
+        "enabled": images || error != Value::Null,
+        "available": images,
+        "error": error,
+        "encoder": v.label(),
+        "fallback": null,
+    })
+}
+
 async fn health(State(st): State<Arc<AppState>>) -> Response {
     // /health (server.py:11699) with the image/translation/web-search lanes absent from this port.
     json_resp(
         StatusCode::OK,
         json!({
             "status": "ok", "max_context": st.context, "model": st.model,
-            "images": false, "api_key": st.api_key.is_some(), "image_generation": false,
+            // `"images": svc.vision is not None` (`:12603`): the webui's attach gate
+            // (`serve/web/app.js:145` `health.images`).
+            "images": st.vision.is_some(), "api_key": st.api_key.is_some(), "image_generation": false,
             "image_only": false, "llm": true, "web_search": false, "thinking": Value::Null,
             "kept_replies": false, "loaded": true, "service": "strata",
         }),
@@ -633,9 +661,11 @@ async fn v1_status(State(st): State<Arc<AppState>>) -> Response {
             "context": {"native": st.context, "max_positions": st.context},
             "concurrency": {"serving": 1, "requested": 1},
             "dialects": ["/v1/chat/completions", "/v1/completions"],
-            "vision": {"images": false, "max_images": 0, "max_image_pixels": 0, "max_video_pixels": 0,
-                       "max_pixels_setting": null, "video": false, "native_tools": false,
-                       "image_only": false, "text_tool_images": false},
+            // `v1_status` (`:7989-8023`): `images` is the live encoder (present and not
+            // dead), `enabled` also covers a configured reader that failed to start
+            // (`vision_error`, which this port does not set); `error` is the dead reason,
+            // `encoder` the config's label, `fallback` the GPU -> CPU note (unported).
+            "vision": vision_status(&st).await,
             "images": null, "audio": null, "web_search": null, "translation": null,
         }),
     )
@@ -661,7 +691,9 @@ async fn v1_capabilities(State(st): State<Arc<AppState>>) -> Response {
                 "/tokenize", "/detokenize", "/health", "/metrics", "/metrics/prometheus",
             ],
             "features": {
-                "streaming": true, "tools": true, "structured_output": true, "vision": false,
+                // `has_vision()` (`:6782-6785`): the resident encoder or an in-process
+                // engine reporting `images=1`.
+                "streaming": true, "tools": true, "structured_output": true, "vision": has_vision(&st, &info),
                 "logit_bias": logit_bias, "thinking_budget": true, "prefix_cache": true,
                 "cache_headers": crate::cache_telemetry::EXPOSE_CACHE_HEADERS,
                 "anthropic_messages": true, "openai_responses": true,
@@ -672,9 +704,16 @@ async fn v1_capabilities(State(st): State<Arc<AppState>>) -> Response {
 
 fn model_object(st: &AppState) -> Value {
     // _models (server.py:11841): id, owned_by, status, meta.n_ctx, architecture, limit.
+    // `:12757`: `input_modalities` gains "image" when the server can read pictures.
+    let info = st.info.lock().unwrap_or_else(|e| e.into_inner());
+    let modalities: Value = if has_vision(st, &info) {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
     json!({"id": st.model, "object": "model", "created": st.started, "owned_by": "xestrata",
            "status": {"value": "loaded"}, "meta": {"n_ctx": st.context},
-           "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+           "architecture": {"input_modalities": modalities, "output_modalities": ["text"]},
            "limit": {"context": st.context}})
 }
 
@@ -736,7 +775,8 @@ async fn props(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
             "model_alias": st.model,
             "chat_template": info.get("source").cloned().unwrap_or_else(|| json!("")),
             "chat_template_caps": info.get("caps").cloned().unwrap_or_else(|| json!({})),
-            "modalities": {"vision": false},
+            // `:14343`: `"vision": svc.vision is not None` — the configured reader, dead or not.
+            "modalities": {"vision": st.vision.is_some()},
             "models_autoload": false,
             "is_sleeping": false,
         }),

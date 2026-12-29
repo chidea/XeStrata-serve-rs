@@ -230,6 +230,9 @@ pub async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap, uri: U
         .iter()
         .cloned()
         .collect();
+    // awaited before the `json_resp(..)` argument list: the `st.info` std-guard temporary
+    // must not be held across this await (it would make the handler future non-`Send`).
+    let vision = vision_block(&st).await;
     json_resp(
         StatusCode::OK,
         metrics_body(
@@ -251,8 +254,24 @@ pub async fn metrics(State(st): State<Arc<AppState>>, headers: HeaderMap, uri: U
             &rows,
             now_secs(),
             &st.info.lock().unwrap_or_else(|e| e.into_inner()),
+            vision.as_ref(),
         ),
     )
+}
+
+/// `metrics()`' `vision` (`:7790`): the encoder block the About reads (`:7835-7842`).
+async fn vision_block(st: &AppState) -> Option<Value> {
+    let m = st.vision.as_ref()?;
+    let v = m.lock().await;
+    Some(json!({
+        "encoder": v.label(),
+        "kind": v.reader_kind(),
+        "max_tokens": v.max_tokens(),
+        "timeouts": v.timeouts(),
+        "restarts": v.restarts(),
+        "error": v.dead(),
+        "fallback": null,
+    }))
 }
 
 /// `POST /metrics/reset` (server.py:12151): `svc.reset_totals()` (:6162) and the answer naming
@@ -460,6 +479,7 @@ pub fn metrics_body(
     rows: &[Value],
     now: f64,
     info: &Map<String, Value>,
+    vision: Option<&Value>,
 ) -> Value {
     // `state` (:7782-7789): busy without a first token is "reading" and an unloaded engine
     // is "unloaded"; this port always has a loaded engine, so busy is "generating" and
@@ -516,8 +536,12 @@ pub fn metrics_body(
         "engine": {
             "model": model,
             "max_context": context,
-            "images": false,
-            "vision": Value::Null,
+            // `"images": vision is not None` (`:7832`) and the About's encoder block
+            // (`:7835-7842`: `encoder`/`kind`/`max_tokens`/`timeouts`/`restarts`/
+            // `error`/`fallback`; the service-level `vision_error`/`vision_fallback`
+            // and the `vision_note` cpu line are unported here).
+            "images": vision.is_some(),
+            "vision": vision.map(|v| v.clone()).unwrap_or(Value::Null),
             "image_models": [],
             // `engine["image_gpu"] = self.image_gpu_mode()` (:7849): `""` without images.
             "image_gpu": "",
@@ -739,6 +763,7 @@ mod tests {
             &[],
             200.0,
             &Map::new(),
+            None,
         );
         let obj = m.as_object().unwrap();
         // The exact top-level key set Service.metrics() (server.py:7211-7238) emits.
@@ -826,6 +851,7 @@ mod tests {
             &[],
             200.0,
             &info,
+            None,
         );
         assert_eq!(m["engine"]["expert_slots"], json!(8));
         assert_eq!(m["engine"]["expert_cache_mib"], json!(1024));
@@ -856,6 +882,7 @@ mod tests {
             &[],
             200.0,
             &info,
+            None,
         );
         assert_eq!(m["engine"]["image_gpu"], "");
         assert_eq!(m["live"]["children"][0]["child_id"], "E0");
@@ -896,7 +923,19 @@ mod tests {
         // `state` (:7782-7789): busy before the first token is "reading"; the live
         // counters (generated/max_tokens/elapsed_s) fill in while busy.
         let tl = TestLive::new();
-        let reading = metrics_body("m", 1, 5, true, 42, &tl.live(), true, &[], 9.0, &Map::new());
+        let reading = metrics_body(
+            "m",
+            1,
+            5,
+            true,
+            42,
+            &tl.live(),
+            true,
+            &[],
+            9.0,
+            &Map::new(),
+            None,
+        );
         assert_eq!(reading["live"]["state"], "reading");
         assert_eq!(reading["live"]["prompt_tokens"], 42);
         assert_eq!(reading["live"]["generated"], 0);
@@ -904,7 +943,19 @@ mod tests {
         tl.2.store(7, Ordering::Relaxed);
         tl.4.store(1000, Ordering::Relaxed); // started at epoch ms 1000
         tl.5.store(256, Ordering::Relaxed);
-        let m = metrics_body("m", 1, 5, true, 42, &tl.live(), true, &[], 9.0, &Map::new());
+        let m = metrics_body(
+            "m",
+            1,
+            5,
+            true,
+            42,
+            &tl.live(),
+            true,
+            &[],
+            9.0,
+            &Map::new(),
+            None,
+        );
         assert_eq!(m["live"]["state"], "generating");
         assert_eq!(m["live"]["prompt_tokens"], 42);
         assert_eq!(m["live"]["generated"], 7);
@@ -963,6 +1014,7 @@ mod tests {
             &rows,
             2000.0,
             &Map::new(),
+            None,
         );
         let kept = body["requests"].as_array().unwrap();
         assert_eq!(kept.len(), 12);
@@ -980,6 +1032,7 @@ mod tests {
             &rows,
             2000.0,
             &Map::new(),
+            None,
         );
         let all = all["requests"].as_array().unwrap();
         assert_eq!(all.len(), 15); // `requests=all` in the path (:11616)
@@ -996,7 +1049,8 @@ mod tests {
                 false,
                 &[],
                 2000.0,
-                &Map::new()
+                &Map::new(),
+                None,
             )["requests"],
             json!([])
         );
