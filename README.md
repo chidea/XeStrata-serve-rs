@@ -152,8 +152,9 @@ replies; regenerate them from the Python oracle only when the oracle changes.
   the thinking/tool-call output parser (port of `serve/frontend.py`).
 - `src/cache.rs`, `src/metrics.rs`, `src/web.rs`, `src/webui.rs`,
   `src/sidecar.rs`, `src/lora.rs`, `src/videos.rs`, `src/images.rs`,
-  `src/translate.rs` — the engine-control, dashboard, web-shell, skills, LoRA,
-  video, image and translation handlers.
+  `src/translate.rs`, `src/vision.rs` — the engine-control, dashboard,
+  web-shell, skills, LoRA, video, image, translation and vision-encoder
+  handlers.
 - `pyoracle/` — the `serve.frontend` shim that lets the parent repo's
   `serve/test_*.py` unittest sources run against the Rust objects.
 
