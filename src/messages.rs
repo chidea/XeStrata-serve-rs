@@ -20,6 +20,11 @@ use std::sync::{LazyLock, Mutex};
 
 pub const TEXT_PARTS: &[&str] = &["text", "input_text"]; // :253 (+ a part with no "type")
 pub const IMAGE_PARTS: &[&str] = &["image_url", "input_image", "image"]; // :265
+/// `IMAGE_PAD` (server.py:172): the template's per-image marker token's text; `_prepare`
+/// expands one marker pad to one per vision row (server.py:8404-8419).
+pub const IMAGE_PAD: &str = "\u{F0E06}";
+/// `VISION_START` (server.py:236): only a pad written right after this marker is an image.
+pub const VISION_START: &str = "<|im_start|>";
 const IMAGE_DETAILS: [&str; 3] = ["low", "high", "xhigh"]; // :266
 const FILE_PARTS: &[&str] = &["file", "input_file"]; // :317
 

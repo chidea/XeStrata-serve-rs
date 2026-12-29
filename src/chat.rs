@@ -106,7 +106,7 @@ pub async fn chat(
             return json_resp(e.0, e.1);
         }
     };
-    let ids: Vec<u32> = enc
+    let mut ids: Vec<u32> = enc
         .get("ids")
         .and_then(|v| v.as_array())
         .map(|a| {
@@ -160,6 +160,7 @@ pub async fn chat(
         let dir = v.dir.clone();
         let mut stems = Vec::new();
         let mut sves = Vec::new();
+        let mut rows = Vec::new();
         for src in &images {
             // `_encode_normalized`'s `data:` decode (`images.py:1155`); `http(s)` hosts and
             // `file_id` are not ported.
@@ -171,10 +172,11 @@ pub async fn chat(
                 Ok(s) => s,
                 Err(msg) => return refuse(400, &msg),
             };
-            let (sve, _tokens) = match v.encode(&stem).await {
+            let (sve, tokens) = match v.encode(&stem).await {
                 Ok(t) => t,
                 Err(msg) => return refuse(400, &msg),
             };
+            rows.push(tokens);
             // `embeddings.keys = [p.stem[:16] for p in src_paths]` (`:8495`): the key is the
             // first 16 hex chars of the `{sha256[:32]}-...` stem, which is what the
             // `img_keys` hex gate (engine.rs:895-903) then accepts.
@@ -221,6 +223,73 @@ pub async fn chat(
         }
         img_keys = Some(stems);
         embeddings = Some(combined);
+        // `:8404-8419`: one <|im_start|> marker pad -> one  per image token. Only
+        // the pads the template wrote right after a <|im_start|> (server.py:8355 `start`) are
+        // images: the same literal inside a message (the `parse_special=False` spelling,
+        // `:8404`) stays text, or the counts no longer match (`the prompt and its images
+        // do not match`, `:8413-8419`).
+        let pad = match sidecar(
+            &st.kit,
+            &json!({"op": "encode", "text": crate::messages::IMAGE_PAD, "parse_special": true}),
+        )
+        .await
+        {
+            Ok(r) => r
+                .get("ids")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+            Err(_) => None,
+        };
+        let start = match sidecar(
+            &st.kit,
+            &json!({"op": "encode", "text": crate::messages::VISION_START, "parse_special": true}),
+        )
+        .await
+        {
+            Ok(r) => r
+                .get("ids")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+            Err(_) => None,
+        };
+        match (pad, start) {
+            (Some(pad), Some(start)) => {
+                let literal = match sidecar(
+                    &st.kit,
+                    &json!({"op": "encode", "text": crate::messages::IMAGE_PAD, "parse_special": false}),
+                )
+                .await
+                {
+                    Ok(r) => r
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_u64())
+                                .map(|v| v as u32)
+                                .collect::<Vec<u32>>()
+                        })
+                        .unwrap_or_default(),
+                    Err(_) => vec![pad],
+                };
+                ids = match expand_image_pads(&ids, &rows, pad, start, &literal) {
+                    Ok(v) => v,
+                    Err(msg) => return refuse(400, msg),
+                };
+                if let Ok(mut g) = st.last_request.try_lock() {
+                    if let Some(lp) = g.as_mut() {
+                        lp.ids = ids.clone();
+                    }
+                }
+            }
+            // A vocabulary without the vision markers cannot carry image rows; the engine's
+            // own `the prompt has more images than the embeddings file` answers instead.
+            _ => {}
+        }
     }
     let keys = match &img_keys {
         // `{**(sampling or {}), "strata_img_keys": img_keys}` (server.py:9181).
@@ -485,7 +554,38 @@ pub async fn chat(
         json_resp(StatusCode::OK, body)
     }
 }
-#[cfg(test)]
+/// `:8404-8419`: one `<|im_start|>` marker pad -> one `` per image token. Only the
+/// pads the template wrote right after a `<|im_start|>` (`start`) are images: the same
+/// literal inside a message (the `parse_special=False` `literal` spelling) stays text, and
+/// a prompt whose marker count differs from `rows.len()` answers the oracle's 400.
+fn expand_image_pads(
+    ids: &[u32],
+    rows: &[i64],
+    pad: u32,
+    start: u32,
+    literal: &[u32],
+) -> Result<Vec<u32>, &'static str> {
+    let mut out: Vec<u32> = Vec::with_capacity(ids.len() + rows.iter().sum::<i64>() as usize);
+    let mut k = 0usize;
+    for (j, t) in ids.iter().enumerate() {
+        if *t == pad && j > 0 && ids[j - 1] == start {
+            if k == rows.len() {
+                return Err("the prompt and its images do not match");
+            }
+            out.resize(out.len() + rows[k] as usize, pad);
+            k += 1;
+        } else if *t == pad {
+            out.extend_from_slice(literal);
+        } else {
+            out.push(*t);
+        }
+    }
+    if k != rows.len() {
+        return Err("the prompt and its images do not match");
+    }
+    Ok(out)
+}
+
 mod tests {
     use super::*;
     use crate::engine::Engine;
@@ -495,6 +595,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use tokio::sync::Mutex;
 
+    #[test]
+    fn expand_image_pads_matches_the_oracle_loop() {
+        let pad = 0xF0E06u32;
+        let start = 0xF0E03u32;
+        // one marker pad after each <|im_start|> -> that image's row count (server.py:8410).
+        assert_eq!(
+            expand_image_pads(&[1, start, pad, 2], &[3], pad, start, &[9]).unwrap(),
+            vec![1, start, pad, pad, pad, 2]
+        );
+        // a literal (parse_special=False) spelling inside text stays text (:8412): only the
+        // pad right after a `<|im_start|>` is a marker; the next one takes the `literal` ids.
+        assert_eq!(
+            expand_image_pads(&[start, pad, pad, 7], &[3], pad, start, &[9, 9]).unwrap(),
+            vec![start, pad, pad, pad, 9, 9, 7]
+        );
+        // more markers than images (:8407-8409) and fewer (:8413-8414) answer the 400.
+        assert_eq!(
+            expand_image_pads(&[start, pad, start, pad], &[3], pad, start, &[9]).unwrap_err(),
+            "the prompt and its images do not match"
+        );
+        assert_eq!(
+            expand_image_pads(&[1, 2], &[3], pad, start, &[9]).unwrap_err(),
+            "the prompt and its images do not match"
+        );
+        // two images: each marker takes its own row count, in order.
+        assert_eq!(
+            expand_image_pads(&[start, pad, start, pad], &[2, 3], pad, start, &[9]).unwrap(),
+            vec![start, pad, pad, start, pad, pad, pad]
+        );
+    }
     /// `_prepare`'s image gate (server.py:8495's ordering: the prompt/400 gates run first, so
     /// the part reaches `data_url_bytes` only for an accepted request): an `https` `image_url`
     /// answers the oracle's `:4323` fall-through sentence (the `http(s)` host fetch itself
