@@ -285,7 +285,10 @@ fn is_signed_digits(s: &str) -> bool {
 /// digits appended in place. `map(to_string).collect().join(",")` allocated one `String` per
 /// id: measured 2.5 ms for a 128K-token prompt, this builds it in 0.74 ms.
 /// `embeddings` is server.py:3427's `GENI {max_new}{keys} {embeddings}` head: the combined
-/// `.sve` file replaces the id list (the prompt is still encoded, the engine ignores the ids).
+/// `.sve` file names the prompt, and the ids still follow it (`{head} {ids}`, server.py:3436).
+/// The engine needs the space after the path to end `emb_path` (`parse_gen_keys`,
+/// include/strata/program/gen_keys.hpp:227-231); without the id tail `emb_path` stays empty and
+/// `generate.cpp:15895` answers `ERR bad request: max_new`. The GENI path ignores the ids' values.
 fn gen_line(max_new: Option<i64>, keys: &str, ids: &[u32], embeddings: Option<&Path>) -> String {
     let head = match embeddings {
         Some(_) => format!("GENI {}", max_new.unwrap_or(-1)),
@@ -296,22 +299,23 @@ fn gen_line(max_new: Option<i64>, keys: &str, ids: &[u32], embeddings: Option<&P
             + keys.len()
             + match embeddings {
                 Some(p) => p.as_os_str().len() + 2,
-                None => ids.len() * 11 + 2,
-            },
+                None => 0,
+            }
+            + ids.len() * 11
+            + 2,
     );
     line.push_str(&head);
     line.push_str(keys);
     line.push(' ');
-    match embeddings {
-        Some(p) => line.push_str(&p.to_string_lossy()),
-        None => {
-            for (k, id) in ids.iter().enumerate() {
-                if k > 0 {
-                    line.push(',');
-                }
-                push_u32(&mut line, *id);
-            }
+    if let Some(p) = embeddings {
+        line.push_str(&p.to_string_lossy());
+        line.push(' ');
+    }
+    for (k, id) in ids.iter().enumerate() {
+        if k > 0 {
+            line.push(',');
         }
+        push_u32(&mut line, *id);
     }
     line.push('\n');
     line
@@ -1017,7 +1021,8 @@ mod tests {
         );
         // empty ids: "{head}{keys} \n" (the old join("") parity, server.py:3277)
         assert_eq!(gen_line(None, "", &[], None), "GEN -1 \n");
-        // `:3427`: the GENI head names the combined embeddings file, not the ids.
+        // `:3427`+`:3436`: the GENI head names the combined embeddings file, then the ids follow
+        // it (the engine ends emb_path at the space before them).
         assert_eq!(
             gen_line(
                 Some(128),
@@ -1025,7 +1030,7 @@ mod tests {
                 &[1, 23],
                 Some(Path::new("/tmp/vision/req-abc123.sve"))
             ),
-            "GENI 128 temperature=0.7 img_keys=ab12,cd34 /tmp/vision/req-abc123.sve\n"
+            "GENI 128 temperature=0.7 img_keys=ab12,cd34 /tmp/vision/req-abc123.sve 1,23\n"
         );
     }
 
