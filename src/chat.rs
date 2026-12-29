@@ -586,6 +586,7 @@ fn expand_image_pads(
     Ok(out)
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::Engine;
