@@ -61,8 +61,11 @@ fn sampling_keys_subset() {
          penalty_present=0.3 penalty_last_n=64 seed=123 cvec=0"
     );
     assert_eq!(openai::sampling_keys(&serde_json::json!({})), "");
-    // top_k clamps like server.py:2192 (0 or >64 -> 64, emitted only when >0).
-    assert_eq!(openai::sampling_keys(&serde_json::json!({"top_k": 0})), "");
+    // top_k clamps like server.py:2185-2187 (any int >= 0 is emitted; 0 or >64 -> 64).
+    assert_eq!(
+        openai::sampling_keys(&serde_json::json!({"top_k": 0})),
+        " top_k=64"
+    );
     assert_eq!(
         openai::sampling_keys(&serde_json::json!({"top_k": 100})),
         " top_k=64"
@@ -194,8 +197,8 @@ fn with_history_tools_leaves_tools_as_they_were() {
 #[test]
 fn routes_use_the_full_sampling_keys() {
     // chat.rs / completions.rs / responses.rs call engine::sampling_keys (the
-    // StrataEngine.sampling_keys mirror, server.py:2118-2277), not the openai
-    // subset: the phase FSM's ids and the conversation-cache keys must reach GEN.
+    // StrataEngine.sampling_keys mirror, server.py:2176-2347): the phase FSM's ids and
+    // the conversation-cache keys must reach GEN.  openai::sampling_keys is the same port.
     let req: serde_json::Value = serde_json::from_str(
         r#"{"temperature":0.7,"phase_think_ids":[100,101],"phase_ans_ids":[102],"edt":true,
             "edt_min":0.3,"xestrata_head_tokens":42,"strata_prefix":{"tokens":7},
@@ -220,18 +223,6 @@ fn routes_use_the_full_sampling_keys() {
         " cvec=0",
     ] {
         assert!(keys.contains(want), "{want} missing from {keys:?}");
-    }
-    // The subset (openai::sampling_keys) silently drops all of these - the old route bug.
-    let subset = openai::sampling_keys(&req);
-    for gone in [
-        "phase_think_ids",
-        "edt=",
-        "head=",
-        "pin=",
-        "draft=",
-        "logprobs=",
-    ] {
-        assert!(!subset.contains(gone), "subset leaked {gone}");
     }
 }
 

@@ -663,8 +663,10 @@ pub fn sampling_keys(req: &Value) -> String {
     sampling_keys_dict(&crate::sampling::merged_sampling(req))
 }
 
-/// `StrataEngine.sampling_keys` (server.py:2118-2277): the ` GEN` line's key string for a
-/// sampling dict, in the same order with the same guards.
+/// `StrataEngine.sampling_keys` (server.py:2176-2347): the ` GEN` line's key string for a
+/// sampling dict, in the oracle's exact order with the same guards - the sampling core, the
+/// `sampled_on`-gated thinking keys and phase ids, the loop/tune/logprobs/ckpt/image/pin/head/
+/// grammar/script/wss/flex keys, `cvec=0|1` and `logit_bias=`.
 pub fn sampling_keys_dict(sampling: &Value) -> String {
     let req = sampling;
     let mut keys = String::new();
@@ -794,7 +796,10 @@ pub fn sampling_keys_dict(sampling: &Value) -> String {
     }
     // "xestrata_draft": this request's drafter under the engine's --draft auto (a new field: no strata_ name)
     if let Some(Value::String(dr)) = req.get("xestrata_draft") {
-        if matches!(dr.as_str(), "mtp" | "dflash2" | "df2" | "auto" | "off") {
+        if matches!(
+            dr.as_str(),
+            "mtp" | "dflash2" | "dfly2" | "df2" | "auto" | "off"
+        ) {
             keys += &format!(" draft={dr}");
         }
     }
@@ -915,6 +920,55 @@ pub fn sampling_keys_dict(sampling: &Value) -> String {
         }
         if is_truthy(sgt.get("code")) {
             keys += " script_code=1";
+        }
+        if is_truthy(sgt.get("alt")) {
+            keys += " script_alt=1";
+        }
+    }
+    if let Some(Value::String(ws)) = req.get("wss_scale") {
+        if ws.trim().eq_ignore_ascii_case("auto") {
+            keys += " wss_scale=auto";
+        }
+    } else if let Some(v) = num(req.get("wss_scale")) {
+        if v >= 0.0 {
+            keys += &format!(" wss_scale={}", py_float(v));
+        }
+    }
+    if let Some(v) = int(req.get("wss_seed")) {
+        if v >= 0 {
+            keys += &format!(" wss_seed={v}");
+        }
+    }
+    if let Some(v) = num(req.get("flex_lambda")) {
+        if v > 0.0 {
+            keys += &format!(" flex_lambda={}", py_float(v));
+            if let Some(a) = num(req.get("flex_alpha")) {
+                if a > 0.0 && a <= 1.0 {
+                    keys += &format!(" flex_alpha={}", py_float(a));
+                }
+            }
+            if let Some(mt) = int(req.get("flex_max_tokens")) {
+                if mt >= 0 {
+                    keys += &format!(" flex_max_tokens={mt}");
+                }
+            }
+            match req.get("flex_neg_ids") {
+                Some(Value::Array(list)) if !list.is_empty() => {
+                    let pts: Vec<String> = list
+                        .iter()
+                        .filter_map(|x| int(Some(x)))
+                        .filter(|x| *x >= 0)
+                        .map(|x| x.to_string())
+                        .collect();
+                    if !pts.is_empty() {
+                        keys += &format!(" flex_neg_ids={}", pts.join(","));
+                    }
+                }
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    keys += &format!(" flex_neg_ids={}", s.trim())
+                }
+                _ => {}
+            }
         }
     }
     keys + &projection_key(req) + &logit_bias_key(req.get("logit_bias"))

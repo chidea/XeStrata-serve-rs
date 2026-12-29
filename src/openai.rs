@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! OpenAI wire shapes: request extraction, engine sampling keys, error bodies, chunks.
 //!
-//! Mirrors serve/server.py: `sampling_keys` (server.py:2166, the common subset), `api_error_body`
+//! Mirrors serve/server.py: `sampling_keys` (server.py:2176-2347), `api_error_body`
 //! (server.py:11045), `stop_strings` (server.py:5835), `max limit = max_completion_tokens ||
 //! max_tokens` (negative = the rest), ids `cmpl-`/`chatcmpl-` + uuid hex[:24], and
 //! `system_fingerprint` (server.py:9874).
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub fn new_id(prefix: &str) -> String {
@@ -34,68 +34,13 @@ pub fn system_fingerprint(version: Option<&str>, model: &str) -> String {
     format!("fp_{}", &format!("{h:016x}")[..12])
 }
 
-fn fnum(m: &Map<String, Value>, key: &str) -> Option<f64> {
-    m.get(key).and_then(|v| v.as_f64())
-}
-
-/// The common core of `sampling_keys` (serve/server.py:2166): temperature (float > 0.0),
-/// top_p (< 1.0), top_k (int clamped 0..64), min_p (0 < v <= 1), seed (int > 0), the three
-/// penalties plus `penalty_last_n` (default 64 when any is set), and `cvec=0` when
-/// `refusal_removal` is false. The Python server adds phase/draft/grammar keys this port omits.
+/// `StrataEngine.sampling_keys` (server.py:2176-2347): the ` GEN` line's key string for a
+/// request, in the oracle's exact order with the same guards - the sampling core, the
+/// `sampled_on`-gated thinking keys and phase ids, the loop/tune/logprobs/ckpt/image/pin/head/
+/// grammar/script/wss/flex keys, `cvec=0|1` and `logit_bias=` (the one emission in
+/// `engine::sampling_keys_dict`; `engine::sampling_keys` adds `sampling::merged_sampling`).
 pub fn sampling_keys(req: &Value) -> String {
-    let m = match req.as_object() {
-        Some(m) => m,
-        None => return String::new(),
-    };
-    let mut out = String::new();
-    if let Some(t) = fnum(m, "temperature") {
-        if t > 0.0 {
-            out.push_str(&format!(" temperature={t}"));
-        }
-    }
-    if let Some(p) = fnum(m, "top_p") {
-        if p < 1.0 {
-            out.push_str(&format!(" top_p={p}"));
-        }
-    }
-    if let Some(k) = m.get("top_k").and_then(|v| v.as_i64()) {
-        let k = k.clamp(0, 64);
-        if k > 0 {
-            out.push_str(&format!(" top_k={k}"));
-        }
-    }
-    if let Some(p) = fnum(m, "min_p") {
-        if p > 0.0 && p <= 1.0 {
-            out.push_str(&format!(" min_p={p}"));
-        }
-    }
-    let rep = fnum(m, "repetition_penalty").filter(|v| *v != 1.0);
-    let freq = fnum(m, "frequency_penalty").filter(|v| *v != 0.0);
-    let pres = fnum(m, "presence_penalty").filter(|v| *v != 0.0);
-    if rep.is_some() || freq.is_some() || pres.is_some() {
-        if let Some(v) = rep {
-            out.push_str(&format!(" penalty_repeat={v}"));
-        }
-        if let Some(v) = freq {
-            out.push_str(&format!(" penalty_freq={v}"));
-        }
-        if let Some(v) = pres {
-            out.push_str(&format!(" penalty_present={v}"));
-        }
-        match m.get("penalty_last_n").and_then(|v| v.as_i64()) {
-            Some(n) if n >= 0 => out.push_str(&format!(" penalty_last_n={n}")),
-            _ => out.push_str(" penalty_last_n=64"),
-        }
-    }
-    if let Some(s) = m.get("seed").and_then(|v| v.as_i64()) {
-        if s > 0 {
-            out.push_str(&format!(" seed={s}"));
-        }
-    }
-    if m.get("refusal_removal").and_then(|v| v.as_bool()) == Some(false) {
-        out.push_str(" cvec=0");
-    }
-    out
+    crate::engine::sampling_keys_dict(req)
 }
 
 /// `n` for `/v1/chat/completions` (server.py:14082-14085): 1 when absent; a bool, a non-int or
@@ -343,5 +288,262 @@ impl ChunkIds {
         json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
                "system_fingerprint": self.fingerprint,
                "choices": [{"index": index, "delta": delta, "finish_reason": finish}]})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every key of `StrataEngine.sampling_keys` (server.py:2176-2347) in the oracle's order.
+    #[test]
+    fn sampling_keys_emits_every_oracle_key_in_order() {
+        let req = json!({
+            "temperature": 0.7, "top_p": 0.9, "top_k": 100, "min_p": 0.1,
+            "repetition_penalty": 1.1, "frequency_penalty": 0.2, "presence_penalty": 0.3,
+            "thinking_temperature": 0.8, "think_top_p": 0.5, "think_penalty_present": 1.5,
+            "tool_temperature": 0.3,
+            "phase_think_ids": [100, 101], "phase_ans_ids": [102],
+            "phase_tool_ids": " 103,104 ", "phase_end_ids": [105, -1, "x", 106],
+            "edt": true, "edt_min": 0.3, "edt_max": 0.6, "edt_kref": 2,
+            "no_repeat_ngram_size": 3, "seed": 123, "strata_route_prior": false,
+            "xestrata_draft": "dfly2",
+            "xestrata_loop_passes": 2, "loop_cd_omega": 0.5, "loop_cd_thinking": true,
+            "strata_tune": {"pcie_frac": 0.25, "spec_min_p": 1, "aux_cpus": true},
+            "logprobs": true, "top_logprobs": 2, "allowed_token_ids": [5, 6],
+            "strata_checkpoint": false,
+            "strata_img_keys": ["ab12", "0f"],
+            "strata_prefix": {"tokens": 7},
+            "xestrata_head_tokens": 42,
+            "strata_grammar": {"type": "object"},
+            "strata_script": {"table": "/tmp/tbl", "allow": 1, "pending": "p", "code": true, "alt": 1},
+            "wss_scale": "Auto", "wss_seed": 7,
+            "flex_lambda": 0.5, "flex_alpha": 0.25, "flex_max_tokens": 10, "flex_neg_ids": [1, 2],
+            "refusal_removal": false,
+        });
+        assert_eq!(
+            sampling_keys(&req),
+            " temperature=0.7 top_p=0.9 top_k=64 min_p=0.1 penalty_repeat=1.1 penalty_freq=0.2 \
+             penalty_present=0.3 penalty_last_n=64 think_temperature=0.8 think_top_p=0.5 \
+             think_penalty_present=1.5 tool_temperature=0.3 phase_think_ids=100,101 \
+             phase_ans_ids=102 phase_tool_ids=103,104 phase_end_ids=105,106 \
+             edt=1 edt_min=0.3 edt_max=0.6 edt_kref=2.0 no_repeat_ngram_size=3 seed=123 \
+             route_prior=0 draft=dfly2 loop_passes=2 loop_cd_omega=0.5 loop_cd_thinking=1 \
+             pcie_frac=0.25 spec_min_p=1.0 aux_cpus=1 logprobs=2 allowed=5,6 ckpt=0 \
+             img_keys=ab12,0f pin=7 head=42 grammar=eyJ0eXBlIjoib2JqZWN0In0= \
+             script_table=2f746d702f74626c script_allow=1 script_pending=p script_code=1 \
+             script_alt=1 wss_scale=auto wss_seed=7 flex_lambda=0.5 flex_alpha=0.25 \
+             flex_max_tokens=10 flex_neg_ids=1,2 cvec=0"
+        );
+    }
+
+    /// The subset keys keep the old emission order (tests/unit.rs `sampling_keys_subset`).
+    #[test]
+    fn sampling_keys_subset_order() {
+        let req: Value = serde_json::from_str(
+            r#"{"temperature":0.7,"top_p":0.9,"top_k":40,"min_p":0.1,"repetition_penalty":1.1,
+                "frequency_penalty":0.2,"presence_penalty":0.3,"seed":123,"refusal_removal":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sampling_keys(&req),
+            " temperature=0.7 top_p=0.9 top_k=40 min_p=0.1 penalty_repeat=1.1 penalty_freq=0.2 \
+             penalty_present=0.3 penalty_last_n=64 seed=123 cvec=0"
+        );
+        assert_eq!(sampling_keys(&json!({})), "");
+    }
+
+    /// `sampled_on` (temperature a number > 0.0) gates the whole think_*/phase_*/edt block.
+    #[test]
+    fn think_keys_gated_by_sampled_on() {
+        let req = json!({
+            "thinking_temperature": 0.5, "think_top_p": 0.9, "think_penalty_present": 1.0,
+            "tool_temperature": 0.2, "phase_think_ids": [1], "edt": true, "edt_min": 0.5,
+        });
+        assert_eq!(sampling_keys(&req), "");
+        // temperature=0 is not sampled either (float(t) > 0.0)
+        let req = json!({"temperature": 0, "think_temperature": 0.5, "phase_ans_ids": [7]});
+        assert_eq!(sampling_keys(&req), "");
+        // a think_penalty_present alone does not pull in penalty_last_n without a sampled temperature
+        let req = json!({"think_penalty_present": 1.5, "repetition_penalty": 1.2});
+        assert_eq!(sampling_keys(&req), " penalty_repeat=1.2 penalty_last_n=64");
+    }
+
+    /// `no_repeat_ngram_size=` needs an int >= 2 (a bool is not an int).
+    #[test]
+    fn no_repeat_ngram_guard() {
+        assert_eq!(sampling_keys(&json!({"no_repeat_ngram_size": 1})), "");
+        assert_eq!(sampling_keys(&json!({"no_repeat_ngram_size": true})), "");
+        assert_eq!(
+            sampling_keys(&json!({"no_repeat_ngram_size": 2})),
+            " no_repeat_ngram_size=2"
+        );
+    }
+
+    /// `draft=` only accepts the engine's drafter names (server.py:2251).
+    #[test]
+    fn draft_whitelist() {
+        for dr in ["mtp", "dflash2", "dfly2", "df2", "auto", "off"] {
+            assert_eq!(
+                sampling_keys(&json!({"xestrata_draft": dr})),
+                format!(" draft={dr}")
+            );
+        }
+        assert_eq!(sampling_keys(&json!({"xestrata_draft": "speculative"})), "");
+        assert_eq!(sampling_keys(&json!({"xestrata_draft": 2})), "");
+    }
+
+    /// phase ids: a list keeps the non-negative ints (csv), a string is stripped.
+    #[test]
+    fn phase_ids_list_and_string_forms() {
+        let req = json!({"temperature": 1, "phase_think_ids": [100, -1, "x", 101]});
+        assert_eq!(
+            sampling_keys(&req),
+            " temperature=1.0 phase_think_ids=100,101"
+        );
+        let req = json!({"temperature": 1, "phase_ans_ids": " 42 "});
+        assert_eq!(sampling_keys(&req), " temperature=1.0 phase_ans_ids=42");
+        // an all-invalid list emits nothing (the empty csv), and neither does a blank string
+        let req =
+            json!({"temperature": 1, "phase_end_ids": [null, -1, true], "phase_tool_ids": "  "});
+        assert_eq!(sampling_keys(&req), " temperature=1.0");
+    }
+
+    /// `edt=1` (and its edt_min/edt_max/edt_kref tail) needs exactly `true`.
+    #[test]
+    fn edt_requires_true() {
+        let req = json!({"temperature": 1, "edt": false, "edt_min": 0.5});
+        assert_eq!(sampling_keys(&req), " temperature=1.0");
+        let req = json!({"temperature": 1, "edt": 1, "edt_min": 0.5});
+        assert_eq!(sampling_keys(&req), " temperature=1.0");
+        let req =
+            json!({"temperature": 1, "edt": true, "edt_min": 0.5, "edt_max": 0, "edt_kref": 2});
+        assert_eq!(
+            sampling_keys(&req),
+            " temperature=1.0 edt=1 edt_min=0.5 edt_kref=2.0"
+        );
+    }
+
+    /// `ckpt=0` from `strata_checkpoint: false` or `_xestrata_keep_ckpt: true` (server.py:134).
+    #[test]
+    fn ckpt_zero_triggers() {
+        assert_eq!(
+            sampling_keys(&json!({"strata_checkpoint": false})),
+            " ckpt=0"
+        );
+        assert_eq!(
+            sampling_keys(&json!({"_xestrata_keep_ckpt": true})),
+            " ckpt=0"
+        );
+        assert_eq!(sampling_keys(&json!({"strata_checkpoint": true})), "");
+        assert_eq!(sampling_keys(&json!({"strata_checkpoint": 0})), "");
+        assert_eq!(sampling_keys(&json!({"_xestrata_keep_ckpt": false})), "");
+    }
+
+    /// `img_keys=` needs a non-empty list of non-empty lowercase-hex strings (#2228).
+    #[test]
+    fn img_keys_rejects_non_hex() {
+        assert_eq!(
+            sampling_keys(&json!({"strata_img_keys": ["ab12", "0f"]})),
+            " img_keys=ab12,0f"
+        );
+        assert_eq!(sampling_keys(&json!({"strata_img_keys": []})), "");
+        assert_eq!(sampling_keys(&json!({"strata_img_keys": ["ab12", ""]})), "");
+        assert_eq!(sampling_keys(&json!({"strata_img_keys": ["AB12"]})), "");
+        assert_eq!(sampling_keys(&json!({"strata_img_keys": ["zz"]})), "");
+        assert_eq!(sampling_keys(&json!({"strata_img_keys": "ab12"})), "");
+    }
+
+    /// `wss_scale=auto` for the string (case-insensitive, stripped), else a float >= 0.0.
+    #[test]
+    fn wss_scale_auto_or_number() {
+        assert_eq!(
+            sampling_keys(&json!({"wss_scale": "Auto "})),
+            " wss_scale=auto"
+        );
+        assert_eq!(sampling_keys(&json!({"wss_scale": 1.5})), " wss_scale=1.5");
+        assert_eq!(sampling_keys(&json!({"wss_scale": 0})), " wss_scale=0.0");
+        assert_eq!(sampling_keys(&json!({"wss_scale": -1})), "");
+        assert_eq!(sampling_keys(&json!({"wss_scale": true})), "");
+        assert_eq!(sampling_keys(&json!({"wss_seed": 0})), " wss_seed=0");
+        assert_eq!(sampling_keys(&json!({"wss_seed": -1})), "");
+        assert_eq!(sampling_keys(&json!({"wss_seed": true})), "");
+    }
+
+    /// flex_alpha/flex_max_tokens/flex_neg_ids nest under a positive flex_lambda.
+    #[test]
+    fn flex_keys_nested() {
+        let req = json!({"flex_lambda": 0.5, "flex_alpha": 0.25, "flex_max_tokens": 0,
+                         "flex_neg_ids": [3, -1, "x", 4]});
+        assert_eq!(
+            sampling_keys(&req),
+            " flex_lambda=0.5 flex_alpha=0.25 flex_max_tokens=0 flex_neg_ids=3,4"
+        );
+        // no flex_lambda (or 0) -> no nested key at all
+        assert_eq!(
+            sampling_keys(&json!({"flex_lambda": 0, "flex_alpha": 0.5})),
+            ""
+        );
+        assert_eq!(sampling_keys(&json!({"flex_alpha": 0.5})), "");
+        // out-of-range nested values drop their own key only
+        let req = json!({"flex_lambda": 0.5, "flex_alpha": 1.5, "flex_max_tokens": -1});
+        assert_eq!(sampling_keys(&req), " flex_lambda=0.5");
+        let req = json!({"flex_lambda": 0.5, "flex_neg_ids": " 9 "});
+        assert_eq!(sampling_keys(&req), " flex_lambda=0.5 flex_neg_ids=9");
+        let req = json!({"flex_lambda": 0.5, "flex_neg_ids": [null, -2]});
+        assert_eq!(sampling_keys(&req), " flex_lambda=0.5");
+    }
+
+    /// `aux_cpus=0|1` from a bool or a number that is exactly 0 or 1 (server.py:2246).
+    #[test]
+    fn aux_cpus_zero_or_one() {
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"aux_cpus": false}})),
+            " aux_cpus=0"
+        );
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"aux_cpus": true}})),
+            " aux_cpus=1"
+        );
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"aux_cpus": 0}})),
+            " aux_cpus=0"
+        );
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"aux_cpus": 1.0}})),
+            " aux_cpus=1"
+        );
+        assert_eq!(sampling_keys(&json!({"strata_tune": {"aux_cpus": 2}})), "");
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"aux_cpus": "1"}})),
+            ""
+        );
+        // pcie_frac/spec_min_p stay inside 0.0..1.0
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"pcie_frac": 1}})),
+            " pcie_frac=1.0"
+        );
+        assert_eq!(
+            sampling_keys(&json!({"strata_tune": {"pcie_frac": 1.5}})),
+            ""
+        );
+        assert_eq!(sampling_keys(&json!({"strata_tune": 0})), "");
+    }
+
+    /// `cvec=0|1` only when `refusal_removal` (or the legacy alias) is a bool.
+    #[test]
+    fn cvec_absent_emits_nothing() {
+        assert_eq!(sampling_keys(&json!({})), "");
+        assert_eq!(sampling_keys(&json!({"refusal_removal": true})), " cvec=1");
+        assert_eq!(sampling_keys(&json!({"refusal_removal": 0})), "");
+        assert_eq!(
+            sampling_keys(&json!({"experimental_speed_projection": false})),
+            " cvec=0"
+        );
+        // the bool wins over the alias only when it is a bool
+        assert_eq!(
+            sampling_keys(&json!({"refusal_removal": null, "experimental_speed_projection": true})),
+            " cvec=1"
+        );
     }
 }

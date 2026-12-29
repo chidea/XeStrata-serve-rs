@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
+// The all-keys `sampling_keys` test builds one 22-entry `json!` literal: raise serde_json's
+// `json_internal` macro-expansion recursion past the default 128.
+#![recursion_limit = "256"]
 //! xestrata-serve-rs: an axum front end for `xestrata-engine --serve`, designed as a
 //! replaceable option for serve/server.py (see README.md for the parity matrix).
 //!
