@@ -127,10 +127,11 @@ pub async fn chat(
     }
     // `Service._prepare`'s image path (server.py:8432-8520): every `image_url` part of the
     // normalized messages goes through `Vision` and becomes one combined `.sve` file, written
-    // only after the prompt/400 gates (a refused request leaks nothing); the GEN line then
-    // reads `GENI {max_new}{keys} {path}` (server.py:3427) and `strata_img_keys: stems`
-    // (server.py:9180-9181) makes `sampling_keys` emit `img_keys=stem,stem`
-    // (server.py:2285-2289).
+    // after the render/encode 400 gates (the 529/overflow gates live in `run_gen`, which
+    // unlinks the file on those paths — `drop_embeddings`, server.py:8682-8689); the GEN
+    // line then reads `GENI {max_new}{keys} {path}` (server.py:3427) and
+    // `strata_img_keys: stems` (server.py:9180-9181) makes `sampling_keys` emit
+    // `img_keys=stem,stem` (server.py:2285-2289).
     let images = render
         .get("messages")
         .and_then(Value::as_array)
@@ -174,7 +175,10 @@ pub async fn chat(
                 Ok(t) => t,
                 Err(msg) => return refuse(400, &msg),
             };
-            stems.push(stem);
+            // `embeddings.keys = [p.stem[:16] for p in src_paths]` (`:8495`): the key is the
+            // first 16 hex chars of the `{sha256[:32]}-...` stem, which is what the
+            // `img_keys` hex gate (engine.rs:895-903) then accepts.
+            stems.push(stem[..16].to_string());
             sves.push(sve);
         }
         drop(v);

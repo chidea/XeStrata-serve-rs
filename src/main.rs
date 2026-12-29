@@ -17,6 +17,7 @@ use xestrata_serve_rs::openai::now_unix;
 use xestrata_serve_rs::routes::AppState;
 use xestrata_serve_rs::sampling;
 use xestrata_serve_rs::textkit::TextKit;
+use xestrata_serve_rs::vision;
 
 const USAGE: &str = "\
 xestrata-serve-rs: an axum front end for `xestrata-engine --serve`, a replaceable option for serve/server.py.
@@ -259,6 +260,25 @@ async fn main() -> std::io::Result<()> {
         .unwrap_or_default();
     engine_args.extend(cli_engine_args);
 
+    // `engine_args`' `vision` patch (server.py:5528-5549): a config with a `"vision"`
+    // section but no `--vision` in its args gets `--vision` (plus `--vram-reserve-mib
+    // 700` for `gpu` mode) and the one stderr note; `mode: "dynamic"` adds the silent
+    // `--vision-mmproj`/`--vision-max-tokens`/`--vision-min-tokens`. The instance itself
+    // never spawns `xestrata-vision` until an image request arrives.
+    let (vision, vision_extras) = vision::Vision::from_config(&cfg, &engine_args);
+    engine_args.extend(vision_extras);
+
+    // `svc.text_only` (`:17476-17478`): `--device` in `args[:-1]` followed by `cpu` is
+    // setup's model without a GPU — it reads text only.
+    let text_only = engine_args
+        .iter()
+        .position(|a| a == "--device")
+        .filter(|i| *i < engine_args.len() - 1)
+        .filter(|i| engine_args[i + 1] == "cpu")
+        .map(|_| {
+            "the model runs on the CPU, which reads text only (a GPU reads images)".to_string()
+        });
+
     // The text kit (tokenizer + chat template + output parser) runs in-process: the
     // `serve-rs/textkit.py` sidecar's startup (textkit.py:60-98, deleted with this port)
     // answers its tokenizer-missing/no-template failures on stderr with exit 2.
@@ -373,6 +393,8 @@ async fn main() -> std::io::Result<()> {
         live_started_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         live_max_tokens: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        vision: vision.map(|v| Arc::new(tokio::sync::Mutex::new(v))),
+        text_only,
     });
     // `Telemetry()` at service start (server.py:5938) + the 5 s `telemetry_sampler`
     // daemon thread (:13583-13594): the `/api-monitor` hardware rings.

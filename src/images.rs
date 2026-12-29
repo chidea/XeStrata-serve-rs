@@ -706,7 +706,7 @@ fn index_of(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// `get_payload(decode=True)` for a base64 part: the alphabet's letters, ignoring line
 /// breaks, and the `=` padding.
-fn decode_base64(raw: &[u8]) -> Vec<u8> {
+pub fn decode_base64(raw: &[u8]) -> Vec<u8> {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bits: u32 = 0;
     let mut nbits = 0;
@@ -1360,7 +1360,13 @@ pub async fn license_post(
     if !body.is_empty() && serde_json::from_slice::<Value>(&body).is_err() {
         return json_resp(
             StatusCode::BAD_REQUEST,
-            openai::error_body(400, "send a JSON object", Some("invalid_request_error"), None, None),
+            openai::error_body(
+                400,
+                "send a JSON object",
+                Some("invalid_request_error"),
+                None,
+                None,
+            ),
         );
     }
     json_resp(
@@ -1804,6 +1810,8 @@ mod tests {
             live_started_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             live_max_tokens: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
         })
     }
 
@@ -1865,53 +1873,138 @@ mod tests {
         let raw = |q: Option<&str>| RawQuery(q.map(str::to_string));
         // no/wrong Content-Type -> 415 (:14501-14504)
         assert_eq!(
-            resp(loras_add(State(Arc::clone(&st)), hdrs(&[("content-type", "application/json")]), raw(None)).await).await,
-            (StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({"error": {"message": "send the file as application/octet-stream"}}))
+            resp(
+                loras_add(
+                    State(Arc::clone(&st)),
+                    hdrs(&[("content-type", "application/json")]),
+                    raw(None)
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({"error": {"message": "send the file as application/octet-stream"}})
+            )
         );
         assert_eq!(
             resp(loras_add(State(Arc::clone(&st)), hdrs(&[]), raw(None)).await).await,
-            (StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({"error": {"message": "send the file as application/octet-stream"}}))
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({"error": {"message": "send the file as application/octet-stream"}})
+            )
         );
         // octet-stream + a foreign Origin -> 403 (:14505-14507); the own page's Origin
         // (its own Host) and no Origin go on.
         assert_eq!(
-            resp(loras_add(State(Arc::clone(&st)), hdrs(&[("content-type", "application/octet-stream"), ("origin", "http://evil.example")]), raw(None)).await).await,
-            (StatusCode::FORBIDDEN, json!({"error": {"message": "LoRA files are added only from XeStrata's own page"}}))
+            resp(
+                loras_add(
+                    State(Arc::clone(&st)),
+                    hdrs(&[
+                        ("content-type", "application/octet-stream"),
+                        ("origin", "http://evil.example")
+                    ]),
+                    raw(None)
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": "LoRA files are added only from XeStrata's own page"}})
+            )
         );
         // octet-stream + no Origin + a name `file_name` accepts -> `staging([])`'s 400
         // (loras.py:1080-1085): the terminal answer without an image engine (:14499).
         assert_eq!(
-            resp(loras_add(State(Arc::clone(&st)), hdrs(&[("content-type", "application/octet-stream"), ("host", "127.0.0.1:8080"), ("content-length", "1024")]), raw(Some("name=cat.safetensors"))).await).await,
-            (StatusCode::BAD_REQUEST, json!({"error": {"type": "invalid_request_error", "message": "no image model of this server takes a LoRA"}}))
+            resp(
+                loras_add(
+                    State(Arc::clone(&st)),
+                    hdrs(&[
+                        ("content-type", "application/octet-stream"),
+                        ("host", "127.0.0.1:8080"),
+                        ("content-length", "1024")
+                    ]),
+                    raw(Some("name=cat.safetensors"))
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"type": "invalid_request_error", "message": "no image model of this server takes a LoRA"}})
+            )
         );
         // the own page's own Origin passes `_foreign_origin` the same way (:14703).
         assert_eq!(
-            loras_add_body(&hdrs(&[("content-type", "application/octet-stream"), ("origin", "http://127.0.0.1:8080"), ("host", "127.0.0.1:8080"), ("content-length", "1024")]), "cat.gguf"),
-            (StatusCode::BAD_REQUEST, json!({"error": {"type": "invalid_request_error", "message": NO_LORA_FOLDER}}))
+            loras_add_body(
+                &hdrs(&[
+                    ("content-type", "application/octet-stream"),
+                    ("origin", "http://127.0.0.1:8080"),
+                    ("host", "127.0.0.1:8080"),
+                    ("content-length", "1024")
+                ]),
+                "cat.gguf"
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"type": "invalid_request_error", "message": NO_LORA_FOLDER}})
+            )
         );
         // `int(Content-Length)` on a missing header -> 411 (:14509-14512)
         assert_eq!(
-            loras_add_body(&hdrs(&[("content-type", "application/octet-stream")]), "cat.safetensors").0,
+            loras_add_body(
+                &hdrs(&[("content-type", "application/octet-stream")]),
+                "cat.safetensors"
+            )
+            .0,
             StatusCode::LENGTH_REQUIRED
         );
         // `file_name`'s LoraError (loras.py:1060-1069) answers before `staging`'s
         assert_eq!(
-            loras_add_body(&hdrs(&[("content-type", "application/octet-stream"), ("content-length", "10")]), "").1["error"]["message"],
+            loras_add_body(
+                &hdrs(&[
+                    ("content-type", "application/octet-stream"),
+                    ("content-length", "10")
+                ]),
+                ""
+            )
+            .1["error"]["message"],
             "a LoRA is a .safetensors or .gguf file, not nothing"
         );
         assert_eq!(
-            loras_add_body(&hdrs(&[("content-type", "application/octet-stream"), ("content-length", "10")]), "a/b/cat.txt").1["error"]["message"],
+            loras_add_body(
+                &hdrs(&[
+                    ("content-type", "application/octet-stream"),
+                    ("content-length", "10")
+                ]),
+                "a/b/cat.txt"
+            )
+            .1["error"]["message"],
             "a LoRA is a .safetensors or .gguf file, not cat.txt"
         );
         assert_eq!(
-            loras_add_body(&hdrs(&[("content-type", "application/octet-stream"), ("content-length", "10")]), "..safetensors").1["error"]["message"],
+            loras_add_body(
+                &hdrs(&[
+                    ("content-type", "application/octet-stream"),
+                    ("content-length", "10")
+                ]),
+                "..safetensors"
+            )
+            .1["error"]["message"],
             "the file needs a name"
         );
         // `parse_qs(...).get("name", [""])[0]` (:14507): the first value, blanks dropped
-        assert_eq!(qs_first("name=a.safetensors&name=b.safetensors", "name"), "a.safetensors");
+        assert_eq!(
+            qs_first("name=a.safetensors&name=b.safetensors", "name"),
+            "a.safetensors"
+        );
         assert_eq!(qs_first("name=", "name"), "");
         assert_eq!(qs_first("other=x", "name"), "");
-        assert_eq!(qs_first("name=cat%20one.safetensors", "name"), "cat one.safetensors");
+        assert_eq!(
+            qs_first("name=cat%20one.safetensors", "name"),
+            "cat one.safetensors"
+        );
     }
 
     #[tokio::test]
@@ -1922,14 +2015,36 @@ mod tests {
         let st = fake_state().await;
         let json = [("content-type", "application/json")];
         assert_eq!(
-            resp(loras_remove(State(Arc::clone(&st)), hdrs(&json), Bytes::from_static(br#"{"path": "x.safetensors"}"#)).await).await,
-            (StatusCode::BAD_REQUEST, json!({"error": {"type": "invalid_request_error", "message": "there is no LoRA 'x.safetensors' in the LoRA folder"}}))
+            resp(
+                loras_remove(
+                    State(Arc::clone(&st)),
+                    hdrs(&json),
+                    Bytes::from_static(br#"{"path": "x.safetensors"}"#)
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"type": "invalid_request_error", "message": "there is no LoRA 'x.safetensors' in the LoRA folder"}})
+            )
         );
         // a malformed body -> 400 "send a JSON object" (:14551-14553); an empty body is
         // `b"{}"`, and a non-dict body is `{}` -> `path` None (`None!r`)
         assert_eq!(
-            resp(loras_remove(State(Arc::clone(&st)), hdrs(&json), Bytes::from_static(b"{")).await).await,
-            (StatusCode::BAD_REQUEST, json!({"error": {"type": "invalid_request_error", "message": "send a JSON object"}}))
+            resp(
+                loras_remove(
+                    State(Arc::clone(&st)),
+                    hdrs(&json),
+                    Bytes::from_static(b"{")
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"type": "invalid_request_error", "message": "send a JSON object"}})
+            )
         );
         assert_eq!(
             loras_remove_body(b"").1["error"]["message"],
@@ -1942,8 +2057,19 @@ mod tests {
         // `_own_page("LoRA files can be added or removed")` (server.py:14397-14407):
         // a form body -> the 415, a foreign Origin -> the 403 naming what is guarded
         assert_eq!(
-            resp(loras_remove(State(st), hdrs(&[("content-type", "text/plain")]), Bytes::from_static(b"{}")).await).await,
-            (StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({"error": {"message": "send application/json"}}))
+            resp(
+                loras_remove(
+                    State(st),
+                    hdrs(&[("content-type", "text/plain")]),
+                    Bytes::from_static(b"{}")
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({"error": {"message": "send application/json"}})
+            )
         );
     }
 
@@ -1954,18 +2080,51 @@ mod tests {
         // None` 404 is the same one the GET half answers.
         let st = fake_state().await;
         assert_eq!(
-            resp(license_post(State(Arc::clone(&st)), hdrs(&[("content-type", "application/json")]), AxPath("sam3".into()), Bytes::from_static(b"{}")).await).await,
-            (StatusCode::NOT_FOUND, json!({"error": {"message": "the image tools are not set up"}}))
+            resp(
+                license_post(
+                    State(Arc::clone(&st)),
+                    hdrs(&[("content-type", "application/json")]),
+                    AxPath("sam3".into()),
+                    Bytes::from_static(b"{}")
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": {"message": "the image tools are not set up"}})
+            )
         );
         // a foreign Origin -> `_own_page`'s 403 (:14403-14406), before the body is read
         assert_eq!(
-            resp(license_post(State(st), hdrs(&[("content-type", "application/json"), ("origin", "http://evil.example")]), AxPath("sam3".into()), Bytes::from_static(b"{}")).await).await,
-            (StatusCode::FORBIDDEN, json!({"error": {"message": "a license can be agreed to only from XeStrata's own page (or an origin in the config's trusted_origins)"}}))
+            resp(
+                license_post(
+                    State(st),
+                    hdrs(&[
+                        ("content-type", "application/json"),
+                        ("origin", "http://evil.example")
+                    ]),
+                    AxPath("sam3".into()),
+                    Bytes::from_static(b"{}")
+                )
+                .await
+            )
+            .await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": {"message": "a license can be agreed to only from XeStrata's own page (or an origin in the config's trusted_origins)"}})
+            )
         );
         // `_foreign_origin` (server.py:14697-14704): the trailing `/` trimmed, `://`
         // dropped, no Origin is no browser
         assert!(!foreign_origin(&hdrs(&[])));
-        assert!(!foreign_origin(&hdrs(&[("origin", "http://127.0.0.1:8080/"), ("host", "127.0.0.1:8080")])));
-        assert!(foreign_origin(&hdrs(&[("origin", "https://evil.example"), ("host", "127.0.0.1:8080")])));
+        assert!(!foreign_origin(&hdrs(&[
+            ("origin", "http://127.0.0.1:8080/"),
+            ("host", "127.0.0.1:8080")
+        ])));
+        assert!(foreign_origin(&hdrs(&[
+            ("origin", "https://evil.example"),
+            ("host", "127.0.0.1:8080")
+        ])));
     }
 }

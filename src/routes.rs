@@ -90,6 +90,14 @@ pub struct AppState {
     /// as its final `T` line; `run_gen` never feeds them to the parse session
     /// (server.py:10139-10141), so the closer never lands in a reply's text.
     pub stop_ids: Vec<u32>,
+    /// `Service.vision` (`class Vision`, server.py:3863): the resident image encoder a chat
+    /// request's `image_url` parts drive; `None` when the config has no `vision` section.
+    /// `None` also covers `mode: "dynamic"` (the instance exists but never spawns).
+    pub vision: Option<Arc<tokio::sync::Mutex<crate::vision::Vision>>>,
+    /// `svc.text_only` (`:17475-17478`): why a `--device cpu` model reads no images by
+    /// design; the `_require_vision` gate (`:8347-8348`) answers `images are not
+    /// available: {text_only}`.
+    pub text_only: Option<String>,
 }
 
 impl AppState {
@@ -1008,6 +1016,8 @@ mod tests {
             live_started_ms: Arc::new(AtomicI64::new(0)),
             live_max_tokens: Arc::new(AtomicI64::new(0)),
             live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
         })
     }
 
@@ -1031,9 +1041,20 @@ mod tests {
         assert_eq!(
             body["endpoints"],
             json!([
-                "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens",
-                "/v1/responses", "/v1/models", "/v1/capabilities", "/v1/status", "/v1/skills",
-                "/tokenize", "/detokenize", "/health", "/metrics", "/metrics/prometheus",
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+                "/v1/responses",
+                "/v1/models",
+                "/v1/capabilities",
+                "/v1/status",
+                "/v1/skills",
+                "/tokenize",
+                "/detokenize",
+                "/health",
+                "/metrics",
+                "/metrics/prometheus",
             ])
         );
     }

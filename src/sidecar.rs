@@ -1348,12 +1348,10 @@ static PANEL_WAIT: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 /// `_PANEL_PICK` (skills.py:375).
-static PANEL_PICK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"The user picks one and registers it as a LoRA").unwrap()
-});
+static PANEL_PICK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"The user picks one and registers it as a LoRA").unwrap());
 /// `_SETUP` (skills.py:376) — the negative lookahead needs `fancy_regex`.
-static SETUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bthis setup\b(?!\s*\()").unwrap());
+static SETUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bthis setup\b(?!\s*\()").unwrap());
 
 /// `_family_ids` (skills.py:387-393): the ids of the family a placeholder names —
 /// `qwen-image-2.1` is the `qwen-image` family. No id is guessed: an empty `families`
@@ -1364,7 +1362,9 @@ fn family_ids<'a>(ctx: &'a ModelsCtx, asked: &str) -> Option<&'a [String]> {
     for (f, _) in &ctx.families {
         let f = f.as_str();
         if f.is_empty()
-            || !(asked == f || asked.starts_with(&format!("{f}-")) || f.starts_with(&format!("{asked}-")))
+            || !(asked == f
+                || asked.starts_with(&format!("{f}-"))
+                || f.starts_with(&format!("{asked}-")))
         {
             continue;
         }
@@ -1403,17 +1403,23 @@ fn contract(ctx: &ModelsCtx, base: &str) -> String {
         s
     };
     match qwen {
-        Some(ids) => models += &format!(
-            " Qwen-Image-2.1 ids here: {}.",
-            ids.iter()
-                .enumerate()
-                .map(|(n, i)| format!(
-                    "`{i}`{}",
-                    if n == 0 { " (default of this family)" } else { "" }
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Some(ids) => {
+            models += &format!(
+                " Qwen-Image-2.1 ids here: {}.",
+                ids.iter()
+                    .enumerate()
+                    .map(|(n, i)| format!(
+                        "`{i}`{}",
+                        if n == 0 {
+                            " (default of this family)"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         None => models += " This setup has no Qwen-Image-2.1 model; do not guess a name.",
     }
     [
@@ -1926,7 +1932,9 @@ mod tests {
                     Call <this setup's qwen-image-2.1 model> in this setup.\n\n";
         let out = externalize(text, &ModelsCtx::default(), "http://127.0.0.1:8080");
         assert!(out.starts_with("---\nname: demo\ndescription: A demo.\n---\n"));
-        assert!(out.contains("Input pictures are the links you pass, in order: <input image 2 link>."));
+        assert!(
+            out.contains("Input pictures are the links you pass, in order: <input image 2 link>.")
+        );
         assert!(out.contains("A tool's definition is `GET /v1/skills/<name>` and its arguments are the REST contract."));
         // an empty ctx has no families: the placeholder says so without the model list (skills.py:442),
         // and the later `_SETUP` rule parenthesizes every "this setup", the placeholder's too
@@ -1962,7 +1970,11 @@ mod tests {
     #[test]
     fn v1_skills_one_404() {
         let dir = temp_skills("one");
-        write_skill(&dir, "booru", "---\nname: booru\ndescription: Danbooru tags.\n---\nbody\n");
+        write_skill(
+            &dir,
+            "booru",
+            "---\nname: booru\ndescription: Danbooru tags.\n---\nbody\n",
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1985,11 +1997,7 @@ mod tests {
             let res = skills_one_response(true, &skills, "booru", "127.0.0.1:8080", "http");
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(
-                res.headers()
-                    .get(CONTENT_TYPE)
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
+                res.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap(),
                 "text/markdown; charset=utf-8"
             );
             let bytes = axum::body::to_bytes(res.into_body(), 65_536).await.unwrap();

@@ -38,5 +38,6 @@ pub mod textkit;
 pub mod tokenizer;
 pub mod translate;
 pub mod videos;
+pub mod vision;
 pub mod web;
 pub mod webui;

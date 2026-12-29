@@ -18,6 +18,10 @@ minijinja = { version = "2", features = ["custom_syntax", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
+# `Vision.normalize`'s WebP/TIFF -> PNG re-encode (`server.py:4473`); the oracle's
+# Pillow decodes AVIF too, the port does not (no `avif` feature).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+sha2 = "0.10"
 regex = "1"
 fancy-regex = "0.16"
 unicode-normalization = "0.1"
