@@ -113,6 +113,7 @@ pub async fn completions(
         &ids,
         &sampling_keys(&req),
         openai::max_new(&req),
+        None,
     )
     .await
     {
@@ -137,11 +138,14 @@ pub async fn completions(
                 }
             }
             GenMsg::Progress => {}
+            // `rejected` is not projected here: the oracle surfaces it on
+            // /v1/chat/completions only (server.py:11440, 11574).
             GenMsg::Finish {
                 finish: f,
                 events,
                 prompt_tokens: pt,
                 generated: g,
+                ..
             } => {
                 for e in events.as_array().into_iter().flatten() {
                     text.push_str(e.get("text").and_then(|v| v.as_str()).unwrap_or(""));

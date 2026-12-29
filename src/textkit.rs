@@ -60,6 +60,19 @@ impl TextKit {
             template: Template::Fake(FakeTemplate),
         }
     }
+
+    /// A kit over an in-memory tokenizer (tests only): `new` needs a model directory and
+    /// `fake()` the byte alphabet, neither of which names a chosen vocabulary.
+    #[cfg(test)]
+    pub(crate) fn from_tokenizer(tok: Tokenizer) -> Self {
+        let sessions = ParseSessions::new(tok.clone());
+        Self {
+            tok,
+            sessions,
+            template: Template::Fake(FakeTemplate),
+        }
+    }
+
     /// `svc.stop_ids` (server.py:6102, `stop_token_ids` :1127): the closer ids the engine
     /// emits as its last `T` line; `run_gen` keeps them out of the parse session.
     pub fn stop_ids(&self) -> Vec<u32> {
@@ -418,6 +431,38 @@ impl TextKit {
         Some(tid).filter(|tid| *tid >= 0 && *tid < n_vocab)
     }
 
+    /// `_tool_call_opener_ids` (server.py:8979-8995): the tool-call openers the tokenizer
+    /// encodes as ONE token (`tok.encode(marker, parse_special=True)`), deduplicated and
+    /// in-vocabulary; `run_gen` masks them at -100.0 when `tool_choice` is `none`
+    /// (server.py:9333). The `info["logit_bias"] == 1` capability gate lives at the call
+    /// site, and the marker list keeps the oracle's order (its `CALL_START` first, the
+    /// `concat!` spelling of the same literal last).
+    pub fn tool_call_opener_ids(&self) -> Vec<i64> {
+        let tokens = self.tok.tokens();
+        // `len(tokens) if tokens else None`: an empty alphabet (the `--fake` tokenizer)
+        // carries no upper bound to check.
+        let n_vocab = (!tokens.is_empty()).then(|| tokens.len() as i64);
+        let mut ids: Vec<i64> = Vec::new();
+        for marker in [
+            concat!("<tool", "_call>"), // CALL_START
+            "<|tool_call|>",
+            "<|call|>",
+            concat!("<function", "_calls>"),
+        ] {
+            let tids = match self.tok.encode(marker, true, &[]) {
+                Ok(v) => v,
+                Err(_) => continue, // `except Exception: continue`
+            };
+            if tids.len() == 1 {
+                let tid = tids[0] as i64;
+                if tid >= 0 && n_vocab.map_or(true, |n| tid < n) && !ids.contains(&tid) {
+                    ids.push(tid);
+                }
+            }
+        }
+        ids
+    }
+
     /// `template_info` (textkit.py:211-215, GET /props server.py:13422): source + caps of
     /// the live template.
     fn template_info(&self) -> Value {
@@ -517,4 +562,61 @@ fn reply_error(e: &str) -> Value {
         }
     }
     json!({"error": e, "bad_request": true})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::BpeTokenizer;
+
+    /// `_tool_call_opener_ids` (server.py:8985-8994): each marker `tok.encode(marker,
+    /// parse_special=True)` spells as ONE token joins the list in the oracle's order,
+    /// in-vocabulary and deduplicated (`<|call|>` is not in this vocabulary, so its
+    /// multi-piece encoding is skipped and the repeated `CALL_START` id is not listed
+    /// twice).
+    #[test]
+    fn tool_call_opener_ids_keeps_single_token_markers() {
+        let bpe = BpeTokenizer::new(
+            vec![
+                "<|im_start|>".to_string(),
+                "a".to_string(),
+                "<tool_call>".to_string(),
+                "<|tool_call|>".to_string(),
+                "</s>".to_string(),
+                // `<|call|>` and `<tool_call>` are not specials here, so their plain
+                // pieces must exist in the vocabulary: `encode` returns several ids (the
+                // oracle skips the marker) instead of failing on a token outside it.
+                "<".to_string(),
+                "|".to_string(),
+                "c".to_string(),
+                "l".to_string(),
+                ">".to_string(),
+                "f".to_string(),
+                "u".to_string(),
+                "n".to_string(),
+                "t".to_string(),
+                "i".to_string(),
+                "o".to_string(),
+                "_".to_string(),
+                "s".to_string(),
+            ],
+            Vec::new(),
+            // 3: the special tokens encode() reads whole; 1: the plain pieces.
+            Some(vec![3, 1, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+            "gpt2",
+            None,
+            None,
+        )
+        .expect("in-memory BPE");
+        let kit = TextKit::from_tokenizer(Tokenizer::Bpe(bpe));
+        assert_eq!(kit.tool_call_opener_ids(), vec![2, 3]);
+    }
+
+    /// `len(tokens) if tokens else None` (server.py:8984): the `--fake` byte alphabet
+    /// names no vocabulary to bound, and no marker encodes as one byte, so the list is
+    /// empty (the oracle answers `[]` for a tokenizer with no single-token opener).
+    #[test]
+    fn tool_call_opener_ids_are_empty_for_the_fake_tokenizer() {
+        assert_eq!(TextKit::fake().tool_call_opener_ids(), Vec::<i64>::new());
+    }
 }

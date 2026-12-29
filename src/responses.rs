@@ -1431,7 +1431,7 @@ pub async fn create(
         .and_then(|v| v.as_i64())
         .filter(|v| *v > 0);
     let render_tools = render.get("tools").cloned();
-    let mut rx = match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new).await {
+    let mut rx = match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new, None).await {
         Ok(rx) => rx,
         Err(e) => {
             let body = server_error(e.status().as_u16(), &e.message());
@@ -1458,11 +1458,14 @@ pub async fn create(
                 let events: Vec<Value> = match m {
                     GenMsg::Events(v) => asm.feed(&v),
                     GenMsg::Progress => vec![asm.in_progress()],
+                    // `rejected` is not projected here: the oracle surfaces it on
+                    // /v1/chat/completions only (server.py:11440, 11574).
                     GenMsg::Finish {
                         finish,
                         events,
                         prompt_tokens,
                         generated,
+                        ..
                     } => {
                         let mut out = asm.feed(&events);
                         out.extend(asm.finish(&finish, prompt_tokens, generated));
@@ -1511,11 +1514,14 @@ pub async fn create(
                     asm.feed(&v);
                 }
                 GenMsg::Progress => {}
+                // `rejected` is not projected here: the oracle surfaces it on
+                // /v1/chat/completions only (server.py:11440, 11574).
                 GenMsg::Finish {
                     finish,
                     events,
                     prompt_tokens,
                     generated,
+                    ..
                 } => {
                     asm.feed(&events);
                     let out = asm.finish(&finish, prompt_tokens, generated);

@@ -7,6 +7,7 @@
 //! rides the last choice's finishing chunk.
 
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use crate::jsonbody::JiterJson;
@@ -21,6 +22,7 @@ use crate::engine::sampling_keys;
 use crate::gen::{collect, run_gen, CallStream, GenMsg};
 use crate::openai::{self, ChunkIds};
 use crate::routes::{authorized, deny, json_resp, sidecar, sidecar_error, AppState, LastPrompt};
+use crate::vision;
 
 fn sse_data(v: &Value) -> SseEvent {
     SseEvent::default().data(serde_json::to_string(v).unwrap())
@@ -123,10 +125,121 @@ pub async fn chat(
             ids: ids.clone(),
         });
     }
-    let keys = sampling_keys(&req);
+    // `Service._prepare`'s image path (server.py:8432-8520): every `image_url` part of the
+    // normalized messages goes through `Vision` and becomes one combined `.sve` file, written
+    // only after the prompt/400 gates (a refused request leaks nothing); the GEN line then
+    // reads `GENI {max_new}{keys} {path}` (server.py:3427) and `strata_img_keys: stems`
+    // (server.py:9180-9181) makes `sampling_keys` emit `img_keys=stem,stem`
+    // (server.py:2285-2289).
+    let images = render
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|a| crate::messages::images_of(a))
+        .unwrap_or_default();
+    let mut img_keys: Option<Vec<String>> = None;
+    let mut embeddings: Option<std::path::PathBuf> = None;
+    if !images.is_empty() {
+        let refuse = |status: u16, msg: &str| -> Response {
+            let body = openai::error_body(status, msg, Some("invalid_request_error"), None, None);
+            crate::api_monitor::set_response(&rec, status, &body);
+            json_resp(StatusCode::from_u16(status).unwrap(), body)
+        };
+        let Some(lock) = st.vision.as_ref() else {
+            // `:8346-8353`: no `vision` section (and no `--device cpu` reason) is the
+            // setup sentence; the `text_only` gate above it is the CPU sentence.
+            if let Some(reason) = &st.text_only {
+                return refuse(400, &format!("images are not available: {reason}"));
+            }
+            return refuse(
+                400,
+                "this server was started without the vision encoder (run setup again and choose 'vision'), so it cannot read images",
+            );
+        };
+        let mut v = lock.lock().await;
+        let dir = v.dir.clone();
+        let mut stems = Vec::new();
+        let mut sves = Vec::new();
+        for src in &images {
+            // `_encode_normalized`'s `data:` decode (`images.py:1155`); `http(s)` hosts and
+            // `file_id` are not ported.
+            let bytes = match vision::data_url_bytes(src.as_str().unwrap_or("")) {
+                Ok(b) => b,
+                Err(msg) => return refuse(400, &msg),
+            };
+            let stem = match v.normalize(&bytes) {
+                Ok(s) => s,
+                Err(msg) => return refuse(400, &msg),
+            };
+            let (sve, _tokens) = match v.encode(&stem).await {
+                Ok(t) => t,
+                Err(msg) => return refuse(400, &msg),
+            };
+            stems.push(stem);
+            sves.push(sve);
+        }
+        drop(v);
+        // `write_temporary(combined, src_paths)` (server.py:216-224, :8510): the plain
+        // concatenation of the per-image `.sve` bytes with no header (the oracle's `SVM1`
+        // manifest line belongs to the unported `mode: "dynamic"` splice store).
+        let total: i64 = sves
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0))
+            .sum();
+        let combined = vision::combined_path(&dir, total);
+        let mut buf: Vec<u8> = Vec::with_capacity(total.max(0) as usize);
+        for p in &sves {
+            match std::fs::read(p) {
+                Ok(b) => buf.extend_from_slice(&b),
+                Err(e) => return refuse(400, &format!("the image could not be read ({e})")),
+            }
+        }
+        // `write_temporary` (`:216-224`): `os.open(path, O_WRONLY|O_CREAT|O_TRUNC, 0o600)`
+        // (`:219`) creates the embeddings file mode-`0600` atomically — never a
+        // world-readable window between create and `chmod`.
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&combined)
+        };
+        #[cfg(not(unix))]
+        let opened = std::fs::File::create(&combined);
+        let mut file = match opened {
+            Ok(f) => f,
+            Err(e) => return refuse(400, &format!("the image could not be written ({e})")),
+        };
+        if let Err(e) = file.write_all(&buf) {
+            return refuse(400, &format!("the image could not be written ({e})"));
+        }
+        img_keys = Some(stems);
+        embeddings = Some(combined);
+    }
+    let keys = match &img_keys {
+        // `{**(sampling or {}), "strata_img_keys": img_keys}` (server.py:9181).
+        Some(stems) => {
+            let mut merged = req.clone();
+            merged["strata_img_keys"] = json!(stems);
+            sampling_keys(&merged)
+        }
+        None => sampling_keys(&req),
+    };
     let max_new = openai::max_new(&req);
     let render_tools = render.get("tools").cloned();
-    let rx = match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new).await {
+    let rx = match run_gen(
+        &st,
+        &req,
+        render_tools.as_ref(),
+        &ids,
+        &keys,
+        max_new,
+        embeddings.as_deref(),
+    )
+    .await
+    {
         Ok(rx) => rx,
         Err(e) => {
             let body = e.openai_body();
@@ -153,18 +266,25 @@ pub async fn chat(
                 // choices 2..n: the same rendered prompt, one generation after another
                 let mut rxs = match rx.take() {
                     Some(r) => r,
-                    None => match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new)
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = tx.send(Ok(sse_data(&e.openai_body()))).await;
-                            return; // a choice that fails ends the whole request
+                    // `run()` pops `self.embeddings.path` at admission (server.py:9173): only
+                    // the first choice reads the combined file, the rest are text.
+                    None => {
+                        match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new, None)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(Ok(sse_data(&e.openai_body()))).await;
+                                return; // a choice that fails ends the whole request
+                            }
                         }
-                    },
+                    }
                 };
                 let mut sent_role = false;
                 let mut last_finish: Option<(String, i64, i64)> = None;
+                // `fin["rejected_tool_calls"]` (server.py:11440-11441) rides this choice's
+                // finishing chunk; the non-stream body reads it off the last choice.
+                let mut last_rejected: Vec<Value> = Vec::new();
                 let mut cs = CallStream::default();
                 while let Some(msg) = rxs.recv().await {
                     let mut items: Vec<SseEvent> = Vec::new();
@@ -206,6 +326,7 @@ pub async fn chat(
                             events,
                             prompt_tokens,
                             generated,
+                            rejected,
                         } => {
                             for e in events.as_array().into_iter().flatten() {
                                 if let Some(d) = cs.delta(&e) {
@@ -225,6 +346,7 @@ pub async fn chat(
                             // into "tool_calls" (a call the output ended inside stays "stop").
                             last_finish =
                                 Some((cs.finish_reason(&finish), prompt_tokens, generated));
+                            last_rejected = rejected;
                         }
                         GenMsg::Error(msg) => {
                             crate::api_monitor::note(&rec, "error", json!(msg));
@@ -243,6 +365,11 @@ pub async fn chat(
                         if k == n - 1 {
                             // openai_choices: the usage rides only the last choice's finishing chunk
                             chunk["usage"] = total.take().unwrap_or_else(|| json!({}));
+                        }
+                        // `if fin.get("rejected_tool_calls"):` (server.py:11440): an empty
+                        // list (every block read as a call, or none named) stays absent.
+                        if !last_rejected.is_empty() {
+                            chunk["strata_rejected_tool_calls"] = json!(last_rejected);
                         }
                         let _ = tx.send(Ok(sse_data(&chunk))).await;
                         break;
@@ -269,11 +396,15 @@ pub async fn chat(
     } else {
         let mut choices = Vec::new();
         let mut total: Option<Value> = None;
+        // `last["strata_rejected_tool_calls"]` (server.py:11574-11575): `openai_choices`
+        // reads the body's value off the last choice's finish event.
+        let mut last_rejected: Vec<Value> = Vec::new();
         let mut first_rx = Some(rx);
         for k in 0..n {
             let mut rxs = match first_rx.take() {
                 Some(r) => r,
-                None => match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new).await
+                None => match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, max_new, None)
+                    .await
                 {
                     Ok(r) => r,
                     Err(e) => return json_resp(e.status(), e.openai_body()),
@@ -297,11 +428,13 @@ pub async fn chat(
                         events,
                         prompt_tokens: pt,
                         generated: g,
+                        rejected,
                     } => {
                         collect(events, &mut cs, &mut content, &mut reasoning, &mut calls);
                         finish = cs.finish_reason(&f);
                         prompt_tokens = pt;
                         generated = g;
+                        last_rejected = rejected;
                     }
                     GenMsg::Error(msg) => err = Some(msg),
                 }
@@ -334,11 +467,207 @@ pub async fn chat(
                 json!({"index": k, "message": message, "finish_reason": finish, "logprobs": null}),
             );
         }
-        let body = json!({"id": openai::new_id("chatcmpl"), "object": "chat.completion",
+        let mut body = json!({"id": openai::new_id("chatcmpl"), "object": "chat.completion",
                                          "created": openai::now_unix(), "model": st.model, "system_fingerprint": fp,
                                          "choices": choices,
                                          "usage": total.unwrap_or_else(|| json!({}))});
+        // `if last.get("strata_rejected_tool_calls"):` (server.py:11574-11575): the
+        // names the model wrote inside a call block that did not read as a declared
+        // tool, beside `finish_reason: "stop"` (the text stays as written).
+        if !last_rejected.is_empty() {
+            body["strata_rejected_tool_calls"] = json!(last_rejected);
+        }
         crate::api_monitor::set_response(&rec, 200, &body);
         json_resp(StatusCode::OK, body)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Engine;
+    use crate::textkit::TextKit;
+    use crate::vision::Vision;
+    use axum::http::HeaderMap;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+    use tokio::sync::Mutex;
+
+    /// `_prepare`'s image gate (server.py:8495's ordering: the prompt/400 gates run first, so
+    /// the part reaches `data_url_bytes` only for an accepted request): an `https` `image_url`
+    /// answers the oracle's `:4323` fall-through sentence (the `http(s)` host fetch itself
+    /// is not ported).
+    #[tokio::test]
+    async fn chat_rejects_an_http_image_url_with_the_not_ported_message() {
+        let (vision, _extras) = Vision::from_config(
+            &json!({"vision": {"exe": "xestrata-vision", "mmproj": "m.gguf", "model": "m.gguf"}}),
+            &[],
+        );
+        let st = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_strata_engine.sh"),
+                    &[],
+                    None,
+                    &[],
+                )
+                .await
+                .expect("fixture engine"),
+            )),
+            // `TextKit::fake()` (the `--fake` text kit) answers render/encode without the
+            // pack tokenizer files.
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: vision.map(|v| Arc::new(Mutex::new(v))),
+            text_only: None,
+        });
+        let body = json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+                {"type": "text", "text": "what is this?"},
+            ]}],
+        });
+        let res = chat(State(st), HeaderMap::new(), JiterJson(body)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(res.into_body(), 16_384).await.unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["error"]["message"],
+            "an image must be a data: URL, an http(s) URL or a local file path"
+        );
+    }
+
+    /// An `AppState` over `tests/<fixture>` and `TextKit::fake()` (no pack tokenizer).
+    async fn fake_state(fixture: &str) -> Arc<AppState> {
+        let exe = format!("{}/tests/{}", env!("CARGO_MANIFEST_DIR"), fixture);
+        Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(&exe, &[], None, &[])
+                    .await
+                    .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+        })
+    }
+
+    /// The request the fixture's document answers: one declared tool (`bash`), so the
+    /// sidecar reads `<tool_call><function=ghost>` as a call of an undeclared name
+    /// (`declared_only`, run_gen) and counts it `unread`.
+    fn ghost_request(stream: bool) -> Value {
+        json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": "list the files"}],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+            "max_tokens": 64,
+            // `TextKit::fake()`'s template advertises thinking levels, so the parse session
+            // would run in reasoning mode and never reach the `<function=` name check
+            // (`gen.rs:350-365`); `enable_thinking: false` opens it in text mode.
+            "chat_template_kwargs": {"enable_thinking": false},
+            "stream": stream,
+        })
+    }
+
+    /// The SSE `data:` payloads of a stream response, in order.
+    fn sse_chunks(bytes: &[u8]) -> Vec<Value> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).expect("chunk"))
+            .collect()
+    }
+
+    /// `out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]`
+    /// (server.py:11574-11575): the undeclared name rides the non-stream body beside
+    /// `finish_reason: "stop"`, and the document stays content text as the model wrote it.
+    #[tokio::test]
+    async fn chat_answers_strata_rejected_tool_calls_for_an_undeclared_name() {
+        let st = fake_state("fake_unread_call_engine.sh").await;
+        let res = chat(State(st), HeaderMap::new(), JiterJson(ghost_request(false))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 65_536).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["strata_rejected_tool_calls"],
+            json!([{"name": "ghost", "reason": "undeclared"}])
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "<tool_call><function=ghost>\n<parameter=cmd>\nls\n</parameter>\n</function>\n"
+        );
+    }
+
+    /// `last["strata_rejected_tool_calls"] = fin["rejected_tool_calls"]`
+    /// (server.py:11440-11441): the same list rides the streamed choice's finishing chunk.
+    #[tokio::test]
+    async fn chat_stream_carries_strata_rejected_tool_calls_on_the_last_chunk() {
+        let st = fake_state("fake_unread_call_engine.sh").await;
+        let res = chat(State(st), HeaderMap::new(), JiterJson(ghost_request(true))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 262_144)
+            .await
+            .unwrap();
+        let chunks = sse_chunks(&bytes);
+        let last = chunks
+            .iter()
+            .find(|c| c["choices"][0]["finish_reason"] != Value::Null)
+            .expect("finishing chunk");
+        assert_eq!(
+            last["strata_rejected_tool_calls"],
+            json!([{"name": "ghost", "reason": "undeclared"}])
+        );
+        assert_eq!(last["choices"][0]["finish_reason"], "stop");
+    }
+
+    /// `if fin.get("rejected_tool_calls"):` / `if last.get(...)` (server.py:11440,
+    /// 11574): a turn the parser read whole (`unread == 0`) answers without the key.
+    #[tokio::test]
+    async fn chat_omits_strata_rejected_tool_calls_when_nothing_was_rejected() {
+        let st = fake_state("fake_strata_engine.sh").await;
+        let res = chat(State(st), HeaderMap::new(), JiterJson(ghost_request(false))).await;
+        let bytes = axum::body::to_bytes(res.into_body(), 65_536).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("strata_rejected_tool_calls").is_none());
     }
 }

@@ -4,6 +4,7 @@
 //! `RESUME`/`DONE`/`ERR` out. One generation in flight (the non-batch path); shutdown sends
 //! `QUIT`, then SIGTERM (the engine drains its GPU queues), then SIGKILL (line_process.py:169).
 
+use std::path::Path;
 use std::process::Stdio;
 
 use serde_json::Value;
@@ -151,14 +152,16 @@ impl Engine {
     }
 
     /// `generate()` (server.py:3277): `GEN <max_new><keys> <ids csv>`; `None` max_new asks for
-    /// the rest of the window (`GEN -1`).
+    /// the rest of the window (`GEN -1`). `embeddings` (server.py:3427) swaps the id list for
+    /// the combined `.sve` file a vision request wrote (`GENI <max_new><keys> <path>`).
     pub async fn generate(
         &mut self,
         max_new: Option<i64>,
         keys: &str,
         ids: &[u32],
+        embeddings: Option<&Path>,
     ) -> std::io::Result<()> {
-        let line = gen_line(max_new, keys, ids);
+        let line = gen_line(max_new, keys, ids, embeddings);
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await
     }
@@ -281,17 +284,34 @@ fn is_signed_digits(s: &str) -> bool {
 /// The `GEN <max_new><keys> id,id,...\n` line (server.py:3277): one pre-reserved buffer with
 /// digits appended in place. `map(to_string).collect().join(",")` allocated one `String` per
 /// id: measured 2.5 ms for a 128K-token prompt, this builds it in 0.74 ms.
-fn gen_line(max_new: Option<i64>, keys: &str, ids: &[u32]) -> String {
-    let head = format!("GEN {}", max_new.unwrap_or(-1));
-    let mut line = String::with_capacity(head.len() + keys.len() + ids.len() * 11 + 2);
+/// `embeddings` is server.py:3427's `GENI {max_new}{keys} {embeddings}` head: the combined
+/// `.sve` file replaces the id list (the prompt is still encoded, the engine ignores the ids).
+fn gen_line(max_new: Option<i64>, keys: &str, ids: &[u32], embeddings: Option<&Path>) -> String {
+    let head = match embeddings {
+        Some(_) => format!("GENI {}", max_new.unwrap_or(-1)),
+        None => format!("GEN {}", max_new.unwrap_or(-1)),
+    };
+    let mut line = String::with_capacity(
+        head.len()
+            + keys.len()
+            + match embeddings {
+                Some(p) => p.as_os_str().len() + 2,
+                None => ids.len() * 11 + 2,
+            },
+    );
     line.push_str(&head);
     line.push_str(keys);
     line.push(' ');
-    for (k, id) in ids.iter().enumerate() {
-        if k > 0 {
-            line.push(',');
+    match embeddings {
+        Some(p) => line.push_str(&p.to_string_lossy()),
+        None => {
+            for (k, id) in ids.iter().enumerate() {
+                if k > 0 {
+                    line.push(',');
+                }
+                push_u32(&mut line, *id);
+            }
         }
-        push_u32(&mut line, *id);
     }
     line.push('\n');
     line
@@ -597,13 +617,18 @@ fn projection_key(sampling: &Value) -> String {
 /// A Python `ValueError` (bad id/bias/duplicate) becomes `None`: this port's fixed `String`
 /// signature cannot propagate it, and the serve layer validates requests separately
 /// (`logit_bias.validate_request`, logit_bias.py:115).
-fn normalize_logit_bias(value: &Value) -> Option<Vec<(i64, f64)>> {
+pub(crate) fn normalize_logit_bias(value: &Value) -> Option<Vec<(i64, f64)>> {
     if value.is_null() {
         return Some(Vec::new());
     }
-    let (entries, pairs): (Vec<&Value>, bool) = match value {
-        Value::Object(map) => (map.values().collect(), false),
-        Value::Array(list) => (list.iter().collect(), true),
+    // `isinstance(value, dict): entries = value.items()`: each dict entry becomes the
+    // `[key, bias]` pair below; a list already carries the pairs (`pairs = True`).
+    let (entries, pairs): (Vec<Value>, bool) = match value {
+        Value::Object(map) => (
+            map.iter().map(|(k, v)| serde_json::json!([k, v])).collect(),
+            false,
+        ),
+        Value::Array(list) => (list.clone(), true),
         _ => return None, // expected an object or a list of [token_id, bias] pairs
     };
     let mut out: Vec<(i64, f64)> = Vec::new();
@@ -639,10 +664,16 @@ fn normalize_logit_bias(value: &Value) -> Option<Vec<(i64, f64)>> {
 }
 
 /// `logit_bias.engine_key()` (logit_bias.py:106-112): ` logit_bias=<id>:<%g>,...` sorted by id.
-fn logit_bias_key(value: Option<&Value>) -> String {
-    let Some(mut entries) = value.and_then(normalize_logit_bias) else {
+pub(crate) fn logit_bias_key(value: Option<&Value>) -> String {
+    let Some(entries) = value.and_then(normalize_logit_bias) else {
         return String::new();
     };
+    logit_bias_entries_key(entries)
+}
+
+/// The same key for entries the serve layer merged itself (`run_gen`'s `tool_ban_ids`
+/// merge, server.py:9380-9389): sorted by id, `%g` biases, empty list -> no key.
+pub(crate) fn logit_bias_entries_key(mut entries: Vec<(i64, f64)>) -> String {
     if entries.is_empty() {
         return String::new();
     }
@@ -979,13 +1010,23 @@ mod tests {
     use super::*;
     #[test]
     fn gen_line_matches_the_engine_contract() {
-        assert_eq!(gen_line(None, "", &[1, 23, 456]), "GEN -1 1,23,456\n");
+        assert_eq!(gen_line(None, "", &[1, 23, 456], None), "GEN -1 1,23,456\n");
         assert_eq!(
-            gen_line(Some(5), " temp=0.7", &[0, u32::MAX]),
+            gen_line(Some(5), " temp=0.7", &[0, u32::MAX], None),
             "GEN 5 temp=0.7 0,4294967295\n"
         );
         // empty ids: "{head}{keys} \n" (the old join("") parity, server.py:3277)
-        assert_eq!(gen_line(None, "", &[]), "GEN -1 \n");
+        assert_eq!(gen_line(None, "", &[], None), "GEN -1 \n");
+        // `:3427`: the GENI head names the combined embeddings file, not the ids.
+        assert_eq!(
+            gen_line(
+                Some(128),
+                " temperature=0.7 img_keys=ab12,cd34",
+                &[1, 23],
+                Some(Path::new("/tmp/vision/req-abc123.sve"))
+            ),
+            "GENI 128 temperature=0.7 img_keys=ab12,cd34 /tmp/vision/req-abc123.sve\n"
+        );
     }
 
     /// A stray non-protocol line on the engine's stdout (an `LP ...`, a blank) must not

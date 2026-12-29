@@ -83,8 +83,10 @@ fn anthropic_error(kind: &str, message: &str) -> serde_json::Value {
 fn error_resp(status: StatusCode, mut body: Value, request_id: &str) -> Response {
     body["request_id"] = json!(request_id);
     let mut resp = json_resp(status, body);
-    resp.headers_mut()
-        .insert("request-id", HeaderValue::from_str(request_id).unwrap_or_else(|_| HeaderValue::from_static("req_")));
+    resp.headers_mut().insert(
+        "request-id",
+        HeaderValue::from_str(request_id).unwrap_or_else(|_| HeaderValue::from_static("req_")),
+    );
     resp
 }
 
@@ -1170,11 +1172,7 @@ impl Emitter {
                 // on `GenMsg::Finish` (responses.rs:1252 note), so they read
                 // 0/null.
                 let x = json!({"completion_tokens": generated});
-                for ev in events
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                {
+                for ev in events.as_array().cloned().unwrap_or_default() {
                     self.feed(&ev, out);
                 }
                 self.ensure_start(out);
@@ -1577,17 +1575,26 @@ pub async fn messages(
         crate::api_monitor::set_response(&rec, 200, &msg);
         return json_resp(StatusCode::OK, msg);
     }
-    let mut events =
-        match run_gen(&st, &req, render_tools.as_ref(), &ids, &keys, Some(max_new)).await {
-            Ok(rx) => rx,
-            // ContextOverflow (server.py:332-350) says it the Anthropic way (anthropic_text);
-            // the other refusals (EngineStarting 529, a dead pipe) keep their own message.
-            Err(e) => {
-                let body = anthropic_error(error_type_for(e.status()), &e.anthropic_message());
-                crate::api_monitor::set_response(&rec, e.status().as_u16(), &body);
-                return error_resp(e.status(), body, &rid);
-            }
-        };
+    let mut events = match run_gen(
+        &st,
+        &req,
+        render_tools.as_ref(),
+        &ids,
+        &keys,
+        Some(max_new),
+        None,
+    )
+    .await
+    {
+        Ok(rx) => rx,
+        // ContextOverflow (server.py:332-350) says it the Anthropic way (anthropic_text);
+        // the other refusals (EngineStarting 529, a dead pipe) keep their own message.
+        Err(e) => {
+            let body = anthropic_error(error_type_for(e.status()), &e.anthropic_message());
+            crate::api_monitor::set_response(&rec, e.status().as_u16(), &body);
+            return error_resp(e.status(), body, &rid);
+        }
+    };
     let mid = new_id("msg");
     if req.get("stream").and_then(Value::as_bool).unwrap_or(false) {
         sse_stream(st, events, ids, max_new, mid, rec)
@@ -1688,13 +1695,21 @@ pub async fn count_tokens(
     let (messages, tools, kwargs, _max_new, _stop) = match parse_common(&req) {
         Ok(v) => v,
         Err((status, message)) => {
-            return error_resp(status, anthropic_error(error_type_for(status), &message), &anon_request_id())
+            return error_resp(
+                status,
+                anthropic_error(error_type_for(status), &message),
+                &anon_request_id(),
+            )
         }
     };
     let (ids, _render_tools) = match render_ids(&st, &messages, &tools, &kwargs).await {
         Ok(v) => v,
         Err((status, message)) => {
-            return error_resp(status, anthropic_error(error_type_for(status), &message), &anon_request_id())
+            return error_resp(
+                status,
+                anthropic_error(error_type_for(status), &message),
+                &anon_request_id(),
+            )
         }
     };
     json_resp(StatusCode::OK, count_tokens_body(ids.len()))
@@ -1802,13 +1817,7 @@ mod tests {
     #[test]
     fn stop_reason_mapping() {
         assert_eq!(
-            stop_reason(
-                "stop",
-                &json!({"stop_sequence": ""}),
-                10,
-                false,
-                false
-            ),
+            stop_reason("stop", &json!({"stop_sequence": ""}), 10, false, false),
             "stop_sequence"
         );
         assert_eq!(stop_reason("stop", &json!({}), 10, true, true), "tool_use");
@@ -1817,13 +1826,7 @@ mod tests {
             "end_turn"
         );
         assert_eq!(
-            stop_reason(
-                "length",
-                &json!({"completion_tokens": 3}),
-                10,
-                false,
-                false
-            ),
+            stop_reason("length", &json!({"completion_tokens": 3}), 10, false, false),
             "model_context_window_exceeded"
         );
         assert_eq!(
@@ -1837,16 +1840,13 @@ mod tests {
             "max_tokens"
         );
         assert_eq!(
-            stop_reason(
-                "length",
-                &json!({"completion_tokens": 3}),
-                0,
-                false,
-                false
-            ),
+            stop_reason("length", &json!({"completion_tokens": 3}), 0, false, false),
             "max_tokens"
         );
-        assert_eq!(stop_reason("cancel", &json!({}), 10, false, false), "end_turn");
+        assert_eq!(
+            stop_reason("cancel", &json!({}), 10, false, false),
+            "end_turn"
+        );
         // a call whose final tool_call never arrived leaves `streamed <= finished`
         // false: stop stays end_turn (server.py:11824)
         assert_eq!(stop_reason("stop", &json!({}), 10, true, false), "end_turn");
@@ -1864,7 +1864,16 @@ mod tests {
             ])),
             &mut out,
         );
-        emitter.handle(GenMsg::Finish { finish: "stop".into(), events: json!([]), prompt_tokens: 10, generated: 3 }, &mut out);
+        emitter.handle(
+            GenMsg::Finish {
+                finish: "stop".into(),
+                events: json!([]),
+                prompt_tokens: 10,
+                generated: 3,
+                rejected: vec![],
+            },
+            &mut out,
+        );
         let msg = anthropic_collect(out);
         assert_eq!(msg["id"], "msg_test");
         assert_eq!(msg["type"], "message");
@@ -1895,7 +1904,16 @@ mod tests {
             {"kind": "tool_args", "text": " \"Oslo\"}"},
             {"kind": "tool_call", "text": "", "call": {"name": "get_weather", "arguments": {"city": "Oslo"}, "id": "call_abc"}},
         ])), &mut out);
-        emitter.handle(GenMsg::Finish { finish: "stop".into(), events: json!([]), prompt_tokens: 4, generated: 2 }, &mut out);
+        emitter.handle(
+            GenMsg::Finish {
+                finish: "stop".into(),
+                events: json!([]),
+                prompt_tokens: 4,
+                generated: 2,
+                rejected: vec![],
+            },
+            &mut out,
+        );
         let msg = anthropic_collect(out);
         assert_eq!(msg["stop_reason"], "tool_use");
         let block = &msg["content"][0];

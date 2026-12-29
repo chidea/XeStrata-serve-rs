@@ -4,6 +4,7 @@
 //! events out. The engine and sidecar locks are held for the whole generation (one
 //! generation in flight, like the non-batch path of server.py).
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,10 +12,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
-use crate::engine::Event as EngEvent;
+use crate::engine::{self, Event as EngEvent};
 use crate::metrics;
 use crate::openai;
 use crate::routes::AppState;
+use crate::textkit::TextKit;
 
 pub enum GenMsg {
     Events(Value), // sidecar Events: [{kind, text, call?}]
@@ -24,6 +26,11 @@ pub enum GenMsg {
         events: Value,
         prompt_tokens: i64,
         generated: i64,
+        /// `done["rejected_tool_calls"]` (server.py:10084, 10093-10094): the names the
+        /// model wrote inside a `<tool_call>` block that did not read as a call of a
+        /// declared tool, as `[{"name": nm, "reason": "undeclared"}]`; empty when the
+        /// parser read every block (`unread == 0`) or named none.
+        rejected: Vec<Value>,
     },
     Error(String),
 }
@@ -208,6 +215,76 @@ impl GenError {
     }
 }
 
+/// `rejected = [{"name": nm, "reason": "undeclared"} for nm in named or []]`
+/// (server.py:10084) read off the `parse_finish` reply (`unread`, `unread_names`;
+/// parser.rs:3859-3866). `unread == 0` clears the list even if a name were present
+/// (`unread = getattr(parser, "unread", 0)` then `if unread:` at :10074); an `unread > 0`
+/// with no recorded name (the drifted `<` form, parser.rs:3182) stays empty, so
+/// `if rejected:` (:10093) leaves `done["rejected_tool_calls"]` absent.
+fn rejected_tool_calls(flush: &Value) -> Vec<Value> {
+    if flush.get("unread").and_then(|v| v.as_i64()).unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+    flush
+        .get("unread_names")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .map(|nm| json!({"name": nm, "reason": "undeclared"}))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `tool_choice_of(request.get("tool_choice"))[0] == "none"` (frontend.py:1486-1506):
+/// the string `"none"` or `{"type": "none"}`; anything else (absent, `"auto"`,
+/// `"required"`, `{"type":"function"}`) names another kind.
+fn tool_choice_is_none(req: &Value) -> bool {
+    match req.get("tool_choice") {
+        None => false,
+        Some(v) if v.is_string() => v.as_str() == Some("none"),
+        Some(v) => v.get("type").and_then(|t| t.as_str()) == Some("none"),
+    }
+}
+
+/// `tool_ban_ids` (server.py:9333): `_tool_call_opener_ids` (server.py:8979-8995) only
+/// when `tool_choice` normalizes to `"none"`, and only when the engine's INFO line
+/// advertises `logit_bias` support (`info.get("logit_bias") != 1` returns `[]`).
+async fn tool_ban_ids(
+    req: &Value,
+    info: &serde_json::Map<String, Value>,
+    kit: &TextKit,
+) -> Vec<i64> {
+    if info.get("logit_bias").and_then(|v| v.as_i64()) != Some(1) || !tool_choice_is_none(req) {
+        return Vec::new();
+    }
+    kit.tool_call_opener_ids()
+}
+
+/// The `smp_call = {**(smp_call or {}), "logit_bias": merged_bias}` merge
+/// (server.py:9386-9389) on the GEN line's key string: the request's own
+/// `logit_bias` (`bias_api.normalize`, logit_bias.py:13-51) with each ban id set to
+/// `-100.0` unconditionally (`for tid in tool_ban_ids`, :9387; unlike `reopen_ban_id`
+/// at :9384-9385, these overwrite), re-rendered by `logit_bias.engine_key()`.
+/// `sampling_keys_dict` emits `logit_bias=` last (engine.rs:994), so splitting at the
+/// last `" logit_bias="` drops the old tail; a request with no `logit_bias` key has no
+/// such tail and gains one.
+fn merge_tool_ban_keys(logit_bias: Option<&Value>, ban: &[i64], keys: &str) -> String {
+    if ban.is_empty() {
+        return keys.to_string();
+    }
+    let mut merged = logit_bias
+        .and_then(engine::normalize_logit_bias)
+        .unwrap_or_default();
+    merged.retain(|(id, _)| !ban.contains(id));
+    merged.extend(ban.iter().map(|id| (*id, -100.0)));
+    let head = match keys.rfind(" logit_bias=") {
+        Some(i) => &keys[..i],
+        None => keys,
+    };
+    format!("{head}{}", engine::logit_bias_entries_key(merged))
+}
+
 pub async fn run_gen(
     st: &Arc<AppState>,
     req: &Value,
@@ -215,7 +292,18 @@ pub async fn run_gen(
     ids: &[u32],
     keys: &str,
     max_new: Option<i64>,
+    embeddings: Option<&Path>,
 ) -> Result<tokio::sync::mpsc::Receiver<GenMsg>, GenError> {
+    // `embeddings` is `Service._prepare`'s combined `.sve` file (server.py:8510): the
+    // GEN line becomes `GENI {max_new}{keys} {path}` (server.py:3427). `run()` unlinks
+    // it in its `finally`; a request that never reaches the GEN line unlinks it here
+    // (`drop_embeddings`, server.py:8682-8689).
+    let embeddings_path = embeddings.map(|p| p.to_path_buf());
+    let drop_embeddings = |e: &Option<std::path::PathBuf>| {
+        if let Some(p) = e {
+            let _ = std::fs::remove_file(p);
+        }
+    };
     let mut engine = st.engine.clone().lock_owned().await;
     let mut kit = st.kit.clone().lock_owned().await;
     // ctx = engine.max_context (server.py:7777, the READY line; AppState.context keeps the
@@ -227,6 +315,7 @@ pub async fn run_gen(
         st.context
     };
     if ctx <= 0 {
+        drop_embeddings(&embeddings_path);
         return Err(GenError::Http(
             StatusCode::from_u16(529).unwrap(),
             openai::error_body(
@@ -240,7 +329,10 @@ pub async fn run_gen(
     }
     let max_new = match clamp_max_new(ctx, ids.len() as i64, max_new, st.fit_max_tokens) {
         Ok(v) => Some(v),
-        Err(o) => return Err(GenError::Overflow(o)),
+        Err(o) => {
+            drop_embeddings(&embeddings_path);
+            return Err(GenError::Overflow(o));
+        }
     };
     // The parser's sidecar session (server.py:8406-8410): the request's tools plus the names its
     // own history called (#4663), the config's recover/deferred switches, declared_only like
@@ -280,7 +372,19 @@ pub async fn run_gen(
         .get("id")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    if let Err(e) = engine.generate(max_new, keys, ids).await {
+    // `tool_ban_ids` (server.py:9333, 9380-9389): a `tool_choice: "none"` request masks
+    // the tokenizer's single-token tool-call openers at -100.0, so the model cannot open
+    // a call block on a no-tool turn.
+    let keys = merge_tool_ban_keys(
+        req.get("logit_bias"),
+        &tool_ban_ids(req, &engine.info, &kit).await,
+        keys,
+    );
+    if let Err(e) = engine
+        .generate(max_new, &keys, ids, embeddings_path.as_deref())
+        .await
+    {
+        drop_embeddings(&embeddings_path);
         return Err(GenError::Http(
             StatusCode::INTERNAL_SERVER_ERROR,
             openai::error_body(
@@ -397,8 +501,14 @@ pub async fn run_gen(
                     } else {
                         info.finish.clone()
                     };
-                    let flush = kit.handle(&json!({"op": "parse_finish", "id": sid, "reason": info.finish}));
+                    let flush = kit
+                        .handle(&json!({"op": "parse_finish", "id": sid, "reason": info.finish}));
                     let events = flush.get("events").cloned().unwrap_or_else(|| json!([]));
+                    // `unread = getattr(parser, "unread", 0)` / `rejected = [{"name": nm,
+                    // "reason": "undeclared"} for nm in named or []]` (:10073, :10084);
+                    // `if rejected:` (:10093) keeps the DONE key absent when no name was
+                    // recorded, so the routes project nothing.
+                    let rejected = rejected_tool_calls(&flush);
                     // `self.history.append({...})` (server.py:9186-9211): the row from the
                     // DONE line.  The keys this port cannot observe (`reasoning_recoveries`,
                     // `reasoning_repeat_coverage`, `loop_guard`, `tokenize_ms`, `vision_ms`,
@@ -451,6 +561,7 @@ pub async fn run_gen(
                             events,
                             prompt_tokens: info.prompt_tokens,
                             generated: info.generated,
+                            rejected,
                         })
                         .await;
                     break;
@@ -466,6 +577,11 @@ pub async fn run_gen(
             }
         }
         busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        // `run()`'s `finally: Path(emb).unlink(missing_ok=True)`: the combined
+        // embeddings file is the engine's to read, gone once the stream ends.
+        if let Some(p) = &embeddings_path {
+            let _ = std::fs::remove_file(p);
+        }
     });
     Ok(rx)
 }
@@ -626,8 +742,71 @@ mod tests {
     use crate::engine::Engine;
     use crate::routes::AppState;
     use crate::textkit::TextKit;
+    use crate::tokenizer::{BpeTokenizer, Tokenizer};
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use tokio::sync::Mutex;
+
+    /// `run()`'s `finally: Path(emb).unlink(missing_ok=True)` (server.py:10035): the
+    /// combined `.sve` file a vision request wrote (`_prepare` :8510) is unlinked once
+    /// the generation task ends, so a repeated request never reads a stale one.
+    #[tokio::test]
+    async fn run_gen_unlinks_the_combined_embeddings_when_it_ends() {
+        let dir = std::env::temp_dir().join(format!(
+            "xv-emb-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let combined = dir.join("req-abc123.sve");
+        std::fs::write(&combined, b"sve-bytes").expect("combined file");
+        // `TextKit::fake()` (the `--fake` text kit) keeps this off the pack tokenizer.
+        let state = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_stop_engine.sh"),
+                    &[],
+                    None,
+                    &[],
+                )
+                .await
+                .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_prompt: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+        });
+        let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
+        let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), Some(&combined))
+            .await
+            .expect("run_gen");
+        // The channel closes (every `tx` dropped) only after the task's end runs the
+        // `finally` unlink, so draining to `None` is the deterministic join.
+        while rx.recv().await.is_some() {}
+        assert!(
+            !combined.exists(),
+            "the combined .sve must be unlinked at the end"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The `stop_hit` regression (the compiler's "value assigned to `stop_hit` is
     /// never read" warning named it): the engine's closer `T 248046` sets the flag and
@@ -692,9 +871,11 @@ mod tests {
             live_started_ms: Arc::new(AtomicI64::new(0)),
             live_max_tokens: Arc::new(AtomicI64::new(0)),
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
         });
         let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
-        let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8))
+        let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), None)
             .await
             .expect("run_gen");
         let mut finish = None;
@@ -710,7 +891,7 @@ mod tests {
         );
         // The first request consumed the engine's `DONE`: the next one gets its own
         // (the fixture's fixed `DONE ... stop`), never the first one's leftovers.
-        let mut rx2 = run_gen(&state, &req, None, &[0], "k", Some(8))
+        let mut rx2 = run_gen(&state, &req, None, &[0], "k", Some(8), None)
             .await
             .expect("second run_gen");
         let mut finish2 = None;
@@ -787,6 +968,8 @@ mod tests {
             live_started_ms: Arc::new(AtomicI64::new(0)),
             live_max_tokens: Arc::new(AtomicI64::new(0)),
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
         });
         // `enable_thinking: false`: with the template's thinking levels on, the
         // parser holds the `<tool_call>` opener inside the thinking span and
@@ -804,7 +987,7 @@ mod tests {
         let tools = json!([{"name": "bash", "parameters": {
             "type": "object", "properties": {"command": {"type": "string"}}
         }}]);
-        let mut rx = run_gen(&state, &req, Some(&tools), &[0], "k", Some(8))
+        let mut rx = run_gen(&state, &req, Some(&tools), &[0], "k", Some(8), None)
             .await
             .expect("run_gen");
         let mut cs = CallStream::default();
@@ -954,5 +1137,210 @@ mod tests {
                         "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}})]
         );
         assert_eq!(cs.finish_reason("stop"), "tool_calls");
+    }
+
+    /// `unread = getattr(parser, "unread", 0)` then `rejected = [{"name": nm, "reason":
+    /// "undeclared"} for nm in named or []]` (server.py:10073, 10084): the `parse_finish`
+    /// names ride the DONE as `{name, reason}` pairs. `unread == 0` clears the list, and
+    /// the drifted `<` form (parser.rs:3182) counts an unread block that named nothing, so
+    /// `if rejected:` (:10093) leaves `done["rejected_tool_calls"]` absent.
+    #[test]
+    fn rejected_tool_calls_reads_the_parse_finish_names() {
+        assert_eq!(
+            rejected_tool_calls(&json!({"unread": 2, "unread_names": ["ghost", "nope"]})),
+            vec![
+                json!({"name": "ghost", "reason": "undeclared"}),
+                json!({"name": "nope", "reason": "undeclared"}),
+            ]
+        );
+        assert!(rejected_tool_calls(&json!({"unread": 0, "unread_names": []})).is_empty());
+        assert!(rejected_tool_calls(&json!({"unread": 1})).is_empty());
+        assert!(rejected_tool_calls(&json!({})).is_empty());
+    }
+
+    /// `tool_choice_of(request.get("tool_choice"))[0]` (frontend.py:1486-1506): the string
+    /// `"none"` and `{"type": "none"}` normalize to kind `none`; an absent choice,
+    /// `"auto"`, `"required"` and a named function normalize to another kind.
+    #[test]
+    fn tool_choice_is_none_reads_the_oracle_normalization() {
+        assert!(tool_choice_is_none(&json!({"tool_choice": "none"})));
+        assert!(tool_choice_is_none(
+            &json!({"tool_choice": {"type": "none"}})
+        ));
+        assert!(!tool_choice_is_none(&json!({})));
+        assert!(!tool_choice_is_none(&json!({"tool_choice": "auto"})));
+        assert!(!tool_choice_is_none(&json!({"tool_choice": "required"})));
+        assert!(!tool_choice_is_none(
+            &json!({"tool_choice": {"type": "function", "function": {"name": "bash"}}})
+        ));
+    }
+
+    /// The `smp_call = {**(smp_call or {}), "logit_bias": merged_bias}` merge
+    /// (server.py:9386-9389): `for tid in tool_ban_ids: merged_bias[tid] = -100.0`
+    /// (:9387) overwrites the request's own bias on the same id (unlike `reopen_ban_id`
+    /// at :9384-9385), and `logit_bias.engine_key()` re-renders the list sorted by id.
+    /// An empty `tool_ban_ids` (every kind but `none`, server.py:9333) leaves the keys.
+    #[test]
+    fn merge_tool_ban_keys_masks_the_opener_ids_at_minus_100() {
+        assert_eq!(
+            merge_tool_ban_keys(None, &[248058], " think_auto cvec=0"),
+            " think_auto cvec=0 logit_bias=248058:-100"
+        );
+        assert_eq!(
+            merge_tool_ban_keys(
+                Some(&json!({"5": -1})),
+                &[248058],
+                " cvec=0 logit_bias=5:-1"
+            ),
+            " cvec=0 logit_bias=5:-1,248058:-100"
+        );
+        assert_eq!(
+            merge_tool_ban_keys(
+                Some(&json!({"248058": 2})),
+                &[248058],
+                " cvec=0 logit_bias=248058:2"
+            ),
+            " cvec=0 logit_bias=248058:-100"
+        );
+        assert_eq!(
+            merge_tool_ban_keys(Some(&json!({"5": -1})), &[], " cvec=0 logit_bias=5:-1"),
+            " cvec=0 logit_bias=5:-1"
+        );
+    }
+
+    /// `tool_ban_ids` (server.py:9333): `_tool_call_opener_ids` (server.py:8979-8995)
+    /// returns the single-token opener ids only when the INFO line advertises
+    /// `logit_bias` support (`info.get("logit_bias") != 1` at :8981) AND `tool_choice`
+    /// normalizes to `"none"`.
+    #[tokio::test]
+    async fn tool_ban_ids_gate_on_the_capability_and_the_choice() {
+        let kit = TextKit::from_tokenizer(Tokenizer::Bpe(
+            BpeTokenizer::new(
+                vec![
+                    "<|im_start|>".to_string(),
+                    "a".to_string(),
+                    "<tool_call>".to_string(),
+                    "<|tool_call|>".to_string(),
+                    "</s>".to_string(),
+                    // `<|call|>` and `<tool_call>` are not specials here, so their
+                    // plain pieces must exist in the vocabulary: `encode` returns several
+                    // ids (the oracle skips the marker) instead of failing on a token
+                    // outside it.
+                    "<".to_string(),
+                    "|".to_string(),
+                    "c".to_string(),
+                    "l".to_string(),
+                    ">".to_string(),
+                    "f".to_string(),
+                    "u".to_string(),
+                    "n".to_string(),
+                    "t".to_string(),
+                    "i".to_string(),
+                    "o".to_string(),
+                    "_".to_string(),
+                    "s".to_string(),
+                ],
+                Vec::new(),
+                // 3: the special tokens encode() reads whole; 1: the plain pieces.
+                Some(vec![3, 1, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+                "gpt2",
+                None,
+                None,
+            )
+            .expect("in-memory BPE"),
+        ));
+        let mut info = serde_json::Map::new();
+        info.insert("logit_bias".into(), json!(1));
+        assert_eq!(
+            tool_ban_ids(&json!({"tool_choice": "none"}), &info, &kit).await,
+            vec![2, 3]
+        );
+        assert_eq!(
+            tool_ban_ids(&json!({"tool_choice": {"type": "none"}}), &info, &kit).await,
+            vec![2, 3]
+        );
+        assert_eq!(
+            tool_ban_ids(&json!({"tool_choice": "auto"}), &info, &kit).await,
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            tool_ban_ids(&json!({}), &info, &kit).await,
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            tool_ban_ids(
+                &json!({"tool_choice": "none"}),
+                &serde_json::Map::new(),
+                &kit
+            )
+            .await,
+            Vec::<i64>::new()
+        );
+    }
+
+    /// `done["rejected_tool_calls"]` (server.py:10084, 10093-10094): the drive reads the
+    /// sidecar's `parse_finish` names off the flush and rides them on `GenMsg::Finish`,
+    /// while the document itself stays content text (`finish_reason` "stop").
+    #[tokio::test]
+    async fn run_gen_finish_carries_the_rejected_tool_calls() {
+        let state = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fake_unread_call_engine.sh"
+                    ),
+                    &[],
+                    None,
+                    &[],
+                )
+                .await
+                .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+        });
+        let mut rx = run_gen(
+            &state,
+            &json!({"max_tokens": 64, "chat_template_kwargs": {"enable_thinking": false}}),
+            Some(&json!([{"name": "bash", "parameters": {"type": "object"}}])),
+            &[],
+            "",
+            Some(64),
+            None,
+        )
+        .await
+        .expect("run_gen");
+        let mut finish: Option<Vec<Value>> = None;
+        while let Some(msg) = rx.recv().await {
+            if let GenMsg::Finish { rejected, .. } = msg {
+                finish = Some(rejected);
+            }
+        }
+        assert_eq!(
+            finish.unwrap(),
+            vec![json!({"name": "ghost", "reason": "undeclared"})]
+        );
     }
 }
