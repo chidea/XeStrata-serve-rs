@@ -104,21 +104,18 @@ Implemented routes, as registered in `src/routes.rs`:
 
 ## Not implemented (use serve/server.py for these)
 
-- `/v1/embeddings`, `/v1/audio/*`, vision input images on the chat route,
-  batch slots (`BGEN`), `GENI` embeddings, `ARENA DROP`, `SAVE`/`RESTORE`,
-  `HELPER`, and the full `sampling_keys` list (`think_temperature`,
-  `no_repeat_ngram_size`, `draft=`, `cvec` bits beyond `refusal_removal`, …).
-  `sampling_keys` covers the common subset (temperature, top_p, top_k 0..64
-  clamp, min_p, penalties + `penalty_last_n=64`, seed, `cvec=0`);
-  `loop_passes`, `logprobs`/`top_logprobs` and `strata_grammar` are forwarded
-  as engine keys.
+- `/v1/embeddings`, `/v1/audio/*`, batch slots (`BGEN`), `ARENA DROP`,
+  `SAVE`/`RESTORE`, `HELPER`, and the engine `LP` lines (the `logprobs`/
+  `top_logprobs` request keys are forwarded, but no `logprobs` object is
+  returned). `GENI` embeddings are used by the vision chat path.
 - `system_fingerprint` is `fp_` + a 12-hex FNV-1a digest of `version|model`
-  (shape-identical to server.py:9874's `fp_` + sha256[:12], not bit-equal).
+  (shape-identical to server.py:10655's `fp_` + sha256[:12], not bit-equal).
 - One generation in flight (single engine lock), like the non-batch path of
   server.py; `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
-- `DONE` parsing reads fields 0..8 (`generated`, `prompt_tokens`, `prompt_ms`,
-  `decode_ms`, `finish`, `reused`); the extra cache-stat fields of newer engines
-  are ignored.
+- `sampling_keys` emits the full oracle list (temperature, top_p, top_k 0..64
+  clamp, min_p, penalties + `penalty_last_n=64`, seed, `think_temperature`,
+  `no_repeat_ngram_size`, `draft=`, loop/tune/grammar/script/wss/flex,
+  `cvec=0|1`).
 
 ## Testing
 
