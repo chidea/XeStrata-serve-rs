@@ -13,6 +13,7 @@
 
 pub mod anthropic;
 pub mod api_monitor;
+pub mod batch;
 pub mod cache;
 pub mod cache_telemetry;
 pub mod chat;

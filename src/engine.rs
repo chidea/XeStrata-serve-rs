@@ -54,6 +54,21 @@ pub enum Event {
         slot: i64,
         tokens: i64,
     },
+    /// `BT <slot> <id>`: one generated token of a batch slot (`_pump` server.py:1651 routes it to
+    /// that slot's `slot_q`; the drive reads `f[2]` server.py:3105-3108).
+    Bt {
+        slot: i64,
+        id: u32,
+    },
+    /// `BDONE <slot> <generated> <finish> <decode_ms>`: a batch slot finished (`_apply_bdone`
+    /// server.py:2451-2458 reads `f[2]`/`f[3]`/`f[4]`; `f[3:4] == ["nonfinite"]` server.py:2517
+    /// drops the slot's state, surfaced as `finish = "nonfinite"`).
+    Bdone {
+        slot: i64,
+        generated: Option<i64>,
+        finish: String,
+        decode_ms: Option<f64>,
+    },
     /// `LP <lp> [id:lp ...]`: the engine's raw full-vocabulary natural logprobs beside the
     /// `T <id>` token before it (`StrataEngine._pump` server.py:1657-1658). `next()` ignores
     /// it (its `parse_line` returns `None`); `next_lp()` surfaces it so `run_gen` can keep it
@@ -313,6 +328,37 @@ pub fn parse_line(line: &str) -> Option<Event> {
                 Some(Event::Yielded {
                     slot: f[1].parse().ok()?,
                     tokens: f[2].parse().ok()?,
+                })
+            } else {
+                None
+            }
+        }
+        "BT" => {
+            // `BT <slot> <id>` (`_pump` :1653 `int(line.split()[1])`, the drive :3108 `int(line.split()[2])`)
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 3 && is_digits(f[1]) && is_digits(f[2]) {
+                Some(Event::Bt {
+                    slot: f[1].parse().ok()?,
+                    id: f[2].parse().ok()?,
+                })
+            } else {
+                None
+            }
+        }
+        "BDONE" => {
+            // `_apply_bdone` (server.py:2451-2458): f[2] generated, f[3] finish, f[4] decode_ms;
+            // f[3:4] == ["nonfinite"] (:2517) means the engine dropped the slot's state.
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 4 && is_digits(f[1]) {
+                Some(Event::Bdone {
+                    slot: f[1].parse().ok()?,
+                    generated: if is_digits(f[2]) {
+                        f[2].parse().ok()
+                    } else {
+                        None
+                    },
+                    finish: f[3].to_string(),
+                    decode_ms: f.get(4).and_then(|v| v.parse().ok()),
                 })
             } else {
                 None

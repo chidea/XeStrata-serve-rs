@@ -544,9 +544,13 @@ pub async fn run_gen(
                     }
                 }
                 EngEvent::Reused(_) => {}
-                // BADM/YIELDED belong to batch admissions (server.py:2325/2329); the
-                // single-slot drive never sees them before DONE, so ignore.
-                EngEvent::BadM { .. } | EngEvent::Yielded { .. } => {}
+                // BADM/YIELDED/BT/BDONE belong to batch admissions (server.py:2325/2329,
+                // the BT/BDONE slot lines :1651); the single-slot drive never sees them
+                // before DONE, so ignore.
+                EngEvent::BadM { .. }
+                | EngEvent::Yielded { .. }
+                | EngEvent::Bt { .. }
+                | EngEvent::Bdone { .. } => {}
                 EngEvent::Done(info) => {
                     // `finish = "stop"` (server.py:10140/8687): the closer `T` line set the
                     // flag, so the row and the route report "stop" even if the DONE word
