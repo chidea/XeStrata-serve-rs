@@ -499,7 +499,9 @@ pub async fn chat(
             // message. The run task holds the kit lock until it sends, so the guard is
             // taken here, after the finish arrived.
             let want_lp = engine::top_logprobs(&req).is_some();
-            let mut kit_guard: Option<tokio::sync::OwnedMutexGuard<crate::textkit::TextKit>> = None;
+            // Declared uninitialized: the only read (`kit_guard.as_mut()`) follows
+            // the single `= Some(..)` in the Finish arm, so no dead initial store.
+            let mut kit_guard: Option<tokio::sync::OwnedMutexGuard<crate::textkit::TextKit>>;
             let mut lps: Option<engine::LogprobEntries> = None;
             while let Some(msg) = rxs.recv().await {
                 match msg {

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::engine::{Engine, EngineInfo};
 
@@ -505,6 +505,7 @@ use Engine as _EngineDocLink;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use crate::engine::Event;
 
     fn info(batch: i64) -> serde_json::Map<String, Value> {
@@ -532,9 +533,9 @@ mod tests {
         );
     }
 
-    /// `pick_slot` (server.py:3309-3360): the free slot whose held stream is the
-    /// longest start of the prompt wins (the engine reads only the rest); an all-busy
-    /// engine has none; the one used longest ago is the last resort.
+    /// Tests `pick_slot` (server.py:3309-3360): the free slot whose held stream is
+    /// the longest start of the prompt wins (the engine reads only the rest); an
+    /// all-busy engine has none; the one used longest ago is the last resort.
     #[test]
     fn pick_slot_prefers_the_longest_held_prefix() {
         let mut st = BatchState::from_info(&info(3));
