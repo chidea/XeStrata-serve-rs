@@ -126,8 +126,9 @@ fn explain(e: ImageError) -> (StatusCode, Value) {
 }
 
 /// Python's `repr()` of a string (`{value!r}` in the messages): single quotes unless the
-/// text has a `'` and no `"`; control characters as `\xhh`, `\n`, `\r`, `\t`.
-fn py_repr(s: &str) -> String {
+/// text has a `'` and no `"`; control characters as `\xhh`, `\n`, `\r`, `\t`. cache.rs's
+/// session out-of-step message uses it for `{line.strip()[:200]!r}` (server.py:3657).
+pub(crate) fn py_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {

@@ -22,6 +22,12 @@
 //!   Python's disabled 501 verbatim.
 //! - `GpuBusy`'s `Retry-After` on `/load` and `/wake` (server.py:12257/:12310): the port never
 //!   unloads, so the GPU is never busy against a start.
+//! - The oracle's triggers for `arena_drop` (:1780), `helper` (:1925) and `session_file`
+//!   (:3625): the engine-side calls and their answer-line parses are ported below, but nothing
+//!   calls them yet — this port has no `KeptArena` image unload (`images.rs:11-13`, `/unload`
+//!   answers 501), no `card_lease.py` helper card (`hardware.rs:5-7`, one Intel card), and no
+//!   `--slot-save-path` flag or `POST /slots/{slot}` route (`routes.rs` registers `GET /slots`
+//!   only), so each flow's call site is reported rather than invented.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,6 +54,13 @@ const EVICT_TIMEOUT: Duration = Duration::from_secs(600);
 const EVICT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// `StrataEngine.sleep`/`wake`'s `timeout=120.0` (server.py:1914/:1945).
 const SLEEP_TIMEOUT: Duration = Duration::from_secs(120);
+/// `StrataEngine.arena_drop`'s `timeout=60.0` (server.py:1780).
+const ARENA_TIMEOUT: Duration = Duration::from_secs(60);
+/// `StrataEngine.helper`'s `timeout=120.0` (server.py:1926).
+const HELPER_TIMEOUT: Duration = Duration::from_secs(120);
+/// `SESSION_WAIT_MAX_S` (server.py:364): the largest `SWAIT <phase> <s>` allowance the engine may
+/// announce for one blocking step of a `SAVE`/`RESTORE`.
+const SESSION_WAIT_MAX_S: i64 = 3600;
 
 /// `Service.UNLOAD_WAIT_S` (server.py:6785): what `?wait=1` means.
 pub const UNLOAD_WAIT_S: f64 = 300.0;
@@ -159,6 +172,293 @@ fn err_reason(line: &str, cmd: &str) -> String {
         format!("the engine refused the {cmd} command")
     } else {
         reason.to_string()
+    }
+}
+
+/// The `ARENA k=v ...` answer fields (`arena_drop` server.py:1795):
+/// `{k: int(v) for k, _, v in (kv.partition("=") for kv in line.split()[1:]) if v.isdigit()}` —
+/// a field lands only when its value is a plain digit run (`isdigit()`, no sign), so
+/// `ARENA dropped_mib=12 ranges=3` gives `{"dropped_mib": 12, "ranges": 3}` and a non-digit
+/// value (`ranges=a,b`) or a signed one (`dropped_mib=-3`) is dropped entirely.
+fn parse_arena_fields(parts: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for token in parts {
+        let (k, v) = match token.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (token.as_str(), ""),
+        };
+        if is_digits(v) {
+            out.insert(k.to_string(), json!(v.parse::<i64>().unwrap_or(0)));
+        }
+    }
+    out
+}
+
+/// `arena_drop()` (server.py:1780-1810): `ARENA DROP <mib> <path>` before an image job's unload
+/// while the caller holds the service's FIFO -> `{"dropped_mib": int, "ranges": [...]}` (the
+/// engine answers `ARENA dropped_mib=N ranges=N`, `expert_source.cpp:6921`). `ERR <reason>` is
+/// the oracle's `ValueError` (`CtrlError::Refused`), no answer within 60 s or EOF its
+/// `EngineDied` (`CtrlError::Died`), and a path holding `\r`/`\n`/`\0` the upfront
+/// `ValueError("invalid arena drop path")` (:1783).
+///
+/// No port call site yet: the oracle calls it from `KeptArena` (server.py:16498-16522,
+/// `self.pending` = the ranges file) before an image job unloads the engine; this port has no
+/// image engine (`images.rs:11-13`) and never unloads (`/unload` answers 501 at :745 below).
+pub async fn arena_drop(engine: &mut Engine, mib: i64, path: &str) -> Result<Value, CtrlError> {
+    if path.contains(['\r', '\n', '\0']) {
+        return Err(CtrlError::Refused(String::from("invalid arena drop path")));
+    }
+    if let Err(e) = engine.arena_drop(mib, path).await {
+        return Err(died(&format!("the engine ended ({e})")));
+    }
+    let parts = read_answer(engine, "ARENA ", "ARENA", ARENA_TIMEOUT).await?;
+    Ok(Value::Object(parse_arena_fields(&parts)))
+}
+
+/// `helper()` (server.py:1925-1952): `HELPER on|off` between requests while the caller holds the
+/// service's FIFO -> the helper-card figures. The engine answers
+/// `HELPER <off|on> topo_gen=G req_seq=Q status=S experts=N vram_free_mib=M held_mib=H ms=T`
+/// (`info_line.hpp:113`) and `line.split()[2:]` skips the tag and the direction echo, each
+/// `k=v` taking `int(v)` when `v.lstrip("-").isdigit()`, else the string — so
+/// `HELPER on experts=3 vram_free_mib=100 ms=5` gives
+/// `{"experts": 3, "vram_free_mib": 100, "ms": 5}`.
+///
+/// No port call site yet: the oracle drives it from `card_lease.py`'s helper-card state machine
+/// (`borrow_helper` :1143 sends `HELPER off`, `return_helper` :1347 / `reopen_helper` :1383 send
+/// `HELPER on`, `helper_card_for` server.py:5903 picking the card); this port has no card_lease
+/// layer and serves one Intel card (`hardware.rs:5-7`).
+pub async fn helper(engine: &mut Engine, on: bool) -> Result<Value, CtrlError> {
+    if let Err(e) = engine.helper(on).await {
+        return Err(died(&format!("the engine ended ({e})")));
+    }
+    let parts = read_answer(engine, "HELPER ", "HELPER", HELPER_TIMEOUT).await?;
+    // `line.split()[2:]`: parts[0] is the direction echo, the `k=v` fields follow (:1947)
+    Ok(Value::Object(parse_kv(
+        parts.get(1..).unwrap_or_default(),
+        true,
+    )))
+}
+
+/// `SessionRefused` (server.py:700-716): the engine refused or failed a `SAVE`/`RESTORE` and is
+/// still in step (`SERR <kind> <published> <reason>`, `generate.cpp:15464`); `kind` is the
+/// engine's category and `status()` its HTTP status.
+pub struct SessionRefused {
+    pub kind: String,
+    pub message: String,
+    pub published: bool,
+}
+
+impl SessionRefused {
+    /// `SessionRefused.STATUS` (server.py:703-705): `invalid` 400, `storage` 507, `memory` 503,
+    /// `io` 500 (an unknown kind falls back to `io` in `parse_session_line`).
+    pub fn status(&self) -> u16 {
+        match self.kind.as_str() {
+            "invalid" => 400,
+            "storage" => 507,
+            "memory" => 503,
+            _ => 500,
+        }
+    }
+}
+
+/// `session_file()`'s failure (server.py:3625-3731): the request itself (`ValueError` -> a 400),
+/// the engine refusing while still in step (`SessionRefused`), or the engine ending / answering
+/// out of step (`EngineDied` -> the next request starts it again).
+pub enum SessionError {
+    Invalid(String),
+    Refused(SessionRefused),
+    Died(String),
+}
+
+/// One line of the `SAVE`/`RESTORE` exchange as `session_file`'s loop classifies it
+/// (server.py:3682-3731). `OutOfStep` is the oracle's `out_of_step(line)`: the engine is ended
+/// and the next request starts it again.
+enum SessionLine {
+    Progress {
+        done: i64,
+    },
+    Wait,
+    Fatal(String),
+    Refused {
+        kind: String,
+        reason: String,
+        published: bool,
+    },
+    Answer {
+        tokens: i64,
+        bytes: i64,
+        ms: f64,
+    },
+    Log,
+    OutOfStep,
+}
+
+/// `count(s)` (server.py:3660-3663): `s.isdigit()` only — no sign, no blank, no fraction.
+fn session_count(s: &str) -> Option<i64> {
+    if is_digits(s) {
+        Some(s.parse::<i64>().unwrap_or(0))
+    } else {
+        None
+    }
+}
+
+/// Classify one `SAVE`/`RESTORE` progress line (`session_file`'s loop, server.py:3682-3731):
+/// `SESSION done total` (never going back, `done <= total`), `SWAIT <alpha-phase> <1..=3600>`,
+/// `FATAL <msg>`, `SERR <invalid|storage|memory|io> <0|1> <reason>` (split on single spaces, at
+/// most 4 parts), the `SAVED`/`RESTORED` answer (`<tokens> <bytes> <ms>` with a finite `ms >= 0`),
+/// and the `INFO`/`WARN` heartbeats; anything else is out of step.
+fn parse_session_line(line: &str, want: &str, last_done: i64) -> SessionLine {
+    let f: Vec<&str> = line.split_whitespace().collect(); // Python's `line.split()`
+    let head = f.first().copied().unwrap_or("");
+    match head {
+        "SESSION" => {
+            if f.len() != 3 {
+                return SessionLine::OutOfStep;
+            }
+            let (Some(done), Some(total)) = (session_count(f[1]), session_count(f[2])) else {
+                return SessionLine::OutOfStep;
+            };
+            if done > total || done < last_done {
+                return SessionLine::OutOfStep;
+            }
+            SessionLine::Progress { done }
+        }
+        "SWAIT" => {
+            // `f[1].isalpha() and f[1].isascii()`, `0 < count(f[2]) <= SESSION_WAIT_MAX_S`
+            if f.len() != 3 || f[1].is_empty() || !f[1].bytes().all(|b| b.is_ascii_alphabetic()) {
+                return SessionLine::OutOfStep;
+            }
+            match session_count(f[2]) {
+                Some(s) if (1..=SESSION_WAIT_MAX_S).contains(&s) => SessionLine::Wait,
+                _ => SessionLine::OutOfStep,
+            }
+        }
+        "FATAL" => SessionLine::Fatal(line.get(6..).unwrap_or("").trim().to_string()),
+        "SERR" => {
+            // `line.rstrip("\r\n").split(" ", 3)`: single spaces, at most 4 parts (:3712-15)
+            let parts: Vec<&str> = line.splitn(4, ' ').collect();
+            if parts.len() != 4 {
+                return SessionLine::OutOfStep;
+            }
+            let kind = match parts[1] {
+                "invalid" | "storage" | "memory" | "io" => parts[1].to_string(),
+                _ => return SessionLine::OutOfStep,
+            };
+            let published = match parts[2] {
+                "0" => false,
+                "1" => true,
+                _ => return SessionLine::OutOfStep,
+            };
+            SessionLine::Refused {
+                kind,
+                reason: parts[3].trim().to_string(),
+                published,
+            }
+        }
+        "INFO" | "WARN" => SessionLine::Log, // the heartbeat reset; no `downgrades.from_info_line`
+        head if head == want => {
+            if f.len() != 4 {
+                return SessionLine::OutOfStep;
+            }
+            let (Some(tokens), Some(bytes)) = (session_count(f[1]), session_count(f[2])) else {
+                return SessionLine::OutOfStep;
+            };
+            // `not math.isfinite(ms) or ms < 0` -> out of step (:3725-29)
+            let Ok(ms) = f[3].parse::<f64>() else {
+                return SessionLine::OutOfStep;
+            };
+            if !ms.is_finite() || ms < 0.0 {
+                return SessionLine::OutOfStep;
+            }
+            SessionLine::Answer { tokens, bytes, ms }
+        }
+        _ => SessionLine::OutOfStep,
+    }
+}
+
+/// `session_file()` (server.py:3625-3731): `SAVE <path>` / `RESTORE <path>` between requests
+/// (the caller holds the service's FIFO) -> `{"tokens": int, "bytes": int, "ms": float}`;
+/// `SERR <kind> <published> <reason>` -> `SessionError::Refused`, `FATAL` / an out-of-step line
+/// / EOF -> `SessionError::Died` (the oracle ends the engine, so the next request starts it
+/// again), and `action not in ("save", "restore")` or a path holding `\r`/`\n`/`\0` ->
+/// `SessionError::Invalid` (the oracle's `ValueError`, :3637). The oracle's silence timer
+/// (`engine_silence_s`) cannot fire here: this port has no silence config, exactly its
+/// `silence = 0` path (`left = None`, the wait is untimed), so `SWAIT`'s seconds are only
+/// bounds-checked.
+///
+/// No port call site yet: the oracle's only caller is `slot_action` (server.py:6674-6757,
+/// `POST /slots/0?action=save|restore`), gated on `slot_save_path` (the `--slot-save-path` flag
+/// at :17138, the config key at :17688); this port's `main.rs` has no such flag and `routes.rs`
+/// registers only `GET /slots`, so the trigger does not exist here.
+pub async fn session_file(
+    engine: &mut Engine,
+    action: &str,
+    path: &str,
+) -> Result<Value, SessionError> {
+    if (action != "save" && action != "restore") || path.contains(['\r', '\n', '\0']) {
+        return Err(SessionError::Invalid(String::from(
+            "invalid session command",
+        )));
+    }
+    let want =
+        if action == "save" {
+            engine.save(path).await.map_err(|e| {
+                SessionError::Died(format!("the engine stopped unexpectedly ({e})"))
+            })?;
+            "SAVED"
+        } else {
+            engine.restore(path).await.map_err(|e| {
+                SessionError::Died(format!("the engine stopped unexpectedly ({e})"))
+            })?;
+            "RESTORED"
+        };
+    let mut last_done = -1; // `last_done = -1` before the loop (:3675)
+    loop {
+        let line = match engine.next_line().await {
+            Ok(Some(l)) => l,
+            // `line is None` -> EngineDied("the engine stopped unexpectedly (...)") (:3680)
+            Ok(None) | Err(_) => {
+                return Err(SessionError::Died(String::from(
+                    "the engine stopped unexpectedly",
+                )));
+            }
+        };
+        match parse_session_line(&line, want, last_done) {
+            SessionLine::Progress { done } => last_done = done,
+            SessionLine::Wait => {}
+            SessionLine::Fatal(msg) => {
+                // `line[6:].strip() or "the engine ended during a session restore"` (:3706)
+                return Err(SessionError::Died(if msg.is_empty() {
+                    String::from("the engine ended during a session restore")
+                } else {
+                    msg
+                }));
+            }
+            SessionLine::Refused {
+                kind,
+                reason,
+                published,
+            } => {
+                return Err(SessionError::Refused(SessionRefused {
+                    kind,
+                    message: reason,
+                    published,
+                }));
+            }
+            SessionLine::Answer { tokens, bytes, ms } => {
+                return Ok(json!({"tokens": tokens, "bytes": bytes, "ms": ms}));
+            }
+            SessionLine::Log => {}
+            // `out_of_step(line)` (:3652-3659): the engine is ended and the next request starts
+            // it again, with the offending line's first 200 chars in Python `repr`.
+            SessionLine::OutOfStep => {
+                let cut: String = line.trim().chars().take(200).collect();
+                return Err(SessionError::Died(format!(
+                    "the engine answered a session {action} with {}; the server ended the engine",
+                    crate::images::py_repr(&cut)
+                )));
+            }
+        }
     }
 }
 
@@ -1074,5 +1374,204 @@ mod tests {
         );
         assert_eq!(exchange_disabled_body()["error"]["message"],
                    "conversation cache exchange is disabled (start with --conversation-cache-exchange DIR)");
+    }
+
+    #[test]
+    fn parses_arena_answer_fields() {
+        // `ARENA dropped_mib=12 ranges=3` (expert_source.cpp:6921) -> the dict of int fields
+        let out = parse_arena_fields(&parts("ARENA dropped_mib=12 ranges=3"));
+        assert_eq!(out["dropped_mib"], json!(12));
+        assert_eq!(out["ranges"], json!(3));
+        // `if v.isdigit()`: a non-digit value is dropped, not kept as a string (:1795)
+        let out = parse_arena_fields(&parts("ARENA dropped_mib=12 ranges=a,b"));
+        assert_eq!(out["dropped_mib"], json!(12));
+        assert!(!out.contains_key("ranges"));
+        // `isdigit()` does not accept a sign, so `-3` is dropped too (unlike parse_kv)
+        assert!(!parse_arena_fields(&parts("ARENA dropped_mib=-3")).contains_key("dropped_mib"));
+        // `ERR <reason>` is the oracle's ValueError with the engine's words (:1791)
+        assert_eq!(
+            err_reason("ERR expected: ARENA DROP <mib> <file>", "ARENA"),
+            "expected: ARENA DROP <mib> <file>"
+        );
+        assert_eq!(
+            err_reason("ERR", "ARENA"),
+            "the engine refused the ARENA command" // the :1791 default
+        );
+    }
+
+    #[test]
+    fn parses_helper_answer_fields() {
+        // the engine's real line (info_line.hpp:113): `line.split()[2:]` skips the tag and the
+        // direction echo, `int(v)` for `v.lstrip("-").isdigit()`, the string otherwise (:1947)
+        let p = parts("HELPER off topo_gen=7 req_seq=3 status=ok experts=3 vram_free_mib=100 held_mib=512 ms=5");
+        let out = Value::Object(parse_kv(p.get(1..).unwrap_or_default(), true));
+        assert_eq!(
+            out,
+            json!({"topo_gen": 7, "req_seq": 3, "status": "ok", "experts": 3,
+                   "vram_free_mib": 100, "held_mib": 512, "ms": 5})
+        );
+        // the assignment's shape: `HELPER on experts=3 vram_free_mib=100 ms=5`
+        let p = parts("HELPER on experts=3 vram_free_mib=100 ms=5");
+        let out = Value::Object(parse_kv(p.get(1..).unwrap_or_default(), true));
+        assert_eq!(out, json!({"experts": 3, "vram_free_mib": 100, "ms": 5}));
+        // `ERR` is the ValueError with the :1934 default
+        assert_eq!(
+            err_reason("ERR", "HELPER"),
+            "the engine refused the HELPER command"
+        );
+    }
+
+    #[test]
+    fn parses_session_answer_and_serr_shapes() {
+        // `SAVED <tokens> <bytes> <ms>` (generate.cpp:15604) -> {"tokens", "bytes", "ms"}
+        match parse_session_line("SAVED 4096 16384 12.5", "SAVED", -1) {
+            SessionLine::Answer { tokens, bytes, ms } => {
+                assert_eq!(tokens, 4096);
+                assert_eq!(bytes, 16384);
+                assert_eq!(ms, 12.5);
+            }
+            _ => panic!("the SAVED answer must parse as Answer"),
+        }
+        // `RESTORED` is the want head only for a restore (:3676)
+        assert!(matches!(
+            parse_session_line("RESTORED 4096 16384 0", "RESTORED", -1),
+            SessionLine::Answer { .. }
+        ));
+        assert!(matches!(
+            parse_session_line("RESTORED 4096 16384 0", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        // `count()` is `s.isdigit()`: no sign, no fraction (:3660-63); `ms` must be finite >= 0
+        assert!(matches!(
+            parse_session_line("SAVED -1 5 2.0", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SAVED 1 5 nan", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SAVED 1 5 -0.5", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SAVED 1 5", "SAVED", -1),
+            SessionLine::OutOfStep // len(f) != 4
+        ));
+        // `SERR <kind> <published> <reason>` (generate.cpp:15464) -> the SessionRefused shape
+        match parse_session_line("SERR storage 1 no space left on /var", "SAVED", -1) {
+            SessionLine::Refused {
+                kind,
+                reason,
+                published,
+            } => {
+                assert_eq!(kind, "storage");
+                assert_eq!(reason, "no space left on /var");
+                assert!(published);
+                assert_eq!(
+                    SessionRefused {
+                        kind,
+                        message: reason,
+                        published
+                    }
+                    .status(),
+                    507
+                );
+            }
+            _ => panic!("the SERR line must parse as Refused"),
+        }
+        // `SessionRefused.STATUS` (server.py:703-705): invalid 400, memory 503, io 500
+        assert_eq!(
+            SessionRefused {
+                kind: "invalid".to_string(),
+                message: String::new(),
+                published: false
+            }
+            .status(),
+            400
+        );
+        assert_eq!(
+            SessionRefused {
+                kind: "memory".to_string(),
+                message: String::new(),
+                published: true
+            }
+            .status(),
+            503
+        );
+        assert_eq!(
+            SessionRefused {
+                kind: "io".to_string(),
+                message: String::new(),
+                published: false
+            }
+            .status(),
+            500
+        );
+        // an unknown kind or a bare `SERR` is out of step (:3712-15)
+        assert!(matches!(
+            parse_session_line("SERR weird 1 x", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SERR io 1", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        // `SESSION done total`: done <= total and never going back (:3684-90)
+        assert!(matches!(
+            parse_session_line("SESSION 100 200", "SAVED", -1),
+            SessionLine::Progress { done: 100 }
+        ));
+        assert!(matches!(
+            parse_session_line("SESSION 300 200", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SESSION 50 200", "SAVED", 100),
+            SessionLine::OutOfStep
+        ));
+        // `SWAIT <phase> <s>`: an alpha phase within 1..=SESSION_WAIT_MAX_S (:3696-3704)
+        assert!(matches!(
+            parse_session_line("SWAIT flush 30", "SAVED", -1),
+            SessionLine::Wait
+        ));
+        assert!(matches!(
+            parse_session_line("SWAIT flush 0", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SWAIT flush 3601", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("SWAIT fl_ush 30", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        // `FATAL <msg>` ends the engine; an empty reason takes the caller's default (:3706)
+        match parse_session_line("FATAL the restore transfer failed", "RESTORED", -1) {
+            SessionLine::Fatal(msg) => assert_eq!(msg, "the restore transfer failed"),
+            _ => panic!("the FATAL line must parse as Fatal"),
+        }
+        match parse_session_line("FATAL", "RESTORED", -1) {
+            SessionLine::Fatal(msg) => assert_eq!(msg, ""), // -> the "session restore" default
+            _ => panic!("the bare FATAL line must parse as Fatal"),
+        }
+        // `INFO`/`WARN` are heartbeats; any other line ends the engine (:3716-31)
+        assert!(matches!(
+            parse_session_line("INFO version=0.1.40", "SAVED", -1),
+            SessionLine::Log
+        ));
+        assert!(matches!(
+            parse_session_line("WARN slow flush", "SAVED", -1),
+            SessionLine::Log
+        ));
+        assert!(matches!(
+            parse_session_line("T 5", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
+        assert!(matches!(
+            parse_session_line("", "SAVED", -1),
+            SessionLine::OutOfStep
+        ));
     }
 }

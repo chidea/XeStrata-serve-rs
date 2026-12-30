@@ -125,7 +125,10 @@ fn ids_and_fingerprint_stable_shape() {
     // bit-equal to the oracle: `"fp_" + sha256(f"{version}|{model}").hexdigest()[:12]`
     // (server.py:10656-10658), and an unset version hashes the empty string.
     assert_eq!(fp, "fp_3e85ee5984a2");
-    assert_eq!(openai::system_fingerprint(None, "xestrata"), "fp_868addef7540");
+    assert_eq!(
+        openai::system_fingerprint(None, "xestrata"),
+        "fp_868addef7540"
+    );
     assert_eq!(openai::usage(10, 5)["total_tokens"], 15);
 }
 
