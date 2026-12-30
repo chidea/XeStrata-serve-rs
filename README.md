@@ -104,12 +104,26 @@ Implemented routes, as registered in `src/routes.rs`:
 
 ## Not implemented (use serve/server.py for these)
 
-- `/v1/embeddings`, `/v1/audio/*`, batch slots (`BGEN`), `ARENA DROP`,
-  `SAVE`/`RESTORE`, `HELPER`, and the engine `LP` lines (the `logprobs`/
-  `top_logprobs` request keys are forwarded, but no `logprobs` object is
-  returned). `GENI` embeddings are used by the vision chat path.
-- One generation in flight (single engine lock), like the non-batch path of
-  server.py; `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
+- `/v1/embeddings` and `/v1/audio/*` have no oracle HTTP route in
+  `serve/server.py` (the oracle's "embeddings" are the vision `GENI` `.sve`
+  files), so there is nothing to port; `GENI` embeddings are used by the
+  vision chat path.
+- The engine `LP` lines and the `logprobs` response object are ported
+  (`logprobs.content` with the incremental UTF-8 decode and
+  `allowed_token_ids` renormalisation), but non-stream only: the oracle
+  streams logprobs per delta (`openai_chunks`), which needs a `GenMsg`
+  variant this port does not add.
+- `ARENA DROP`, `SAVE`/`RESTORE`, and `HELPER` control flows are ported
+  (`src/cache.rs`) but have no oracle call site in this port yet (no
+  `KeptArena` image unload, no `--slot-save-path` flag, no card_lease
+  multi-card layer), so they are `pub` engine-level orchestration awaiting a
+  caller.
+- The `--batch` `BGEN` slot state model (`src/batch.rs`: `BGEN`/`BT`/`BDONE`/
+  `BADM`/`BSTOP`, `SLOT_PARK_S`, `BGEN_REFUSALS_MAX`) is ported, but the
+  solo-to-batch `STOP`-promotion and the async `run_batched` line loop are
+  not wired: one generation stays in flight (single engine lock), like the
+  non-batch path of server.py; `stop` takes at most 4 strings
+  (`OPENAI_MAX_STOP`).
 - `sampling_keys` emits the full oracle list (temperature, top_p, top_k 0..64
   clamp, min_p, penalties + `penalty_last_n=64`, seed, `think_temperature`,
   `no_repeat_ngram_size`, `draft=`, loop/tune/grammar/script/wss/flex,
