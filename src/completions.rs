@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Value};
 
-use crate::engine::sampling_keys;
+use crate::engine::{self, sampling_keys};
 use crate::gen::{run_gen, GenMsg};
 use crate::openai;
 use crate::routes::{authorized, deny, json_resp, sidecar, AppState};
@@ -126,6 +126,7 @@ pub async fn completions(
     };
     // completions decode text deltas; stop cuts the accumulated text (server.py:2200).
     let mut text = String::new();
+    let mut lp_lines: Vec<(Option<u32>, String)> = Vec::new();
     let mut finish = "stop".to_string();
     let (mut prompt_tokens, mut generated) = (0i64, 0i64);
     let mut err: Option<String> = None;
@@ -145,6 +146,7 @@ pub async fn completions(
                 events,
                 prompt_tokens: pt,
                 generated: g,
+                lp,
                 ..
             } => {
                 for e in events.as_array().into_iter().flatten() {
@@ -153,6 +155,7 @@ pub async fn completions(
                 finish = f;
                 prompt_tokens = pt;
                 generated = g;
+                lp_lines = lp;
             }
             GenMsg::Error(msg) => err = Some(msg),
         }
@@ -166,10 +169,25 @@ pub async fn completions(
     if stopped {
         finish = "stop".to_string();
     }
+    // `LogprobEntries.take()` (server.py:11186-11213): a completion opens no parse session
+    // and has no thinking, so every entry lands under "content" (the oracle's legacy
+    // completions lists, :11068-11101, are not ported; this keeps the entry object).
+    let logprobs = if engine::top_logprobs(&req).is_some() {
+        let mut kit = st.kit.clone().lock_owned().await;
+        let mut lps = engine::LogprobEntries::new(
+            &mut kit,
+            &st.stop_ids,
+            engine::allowed_ids(&req),
+            lp_lines,
+        );
+        json!({"content": lps.take()})
+    } else {
+        Value::Null
+    };
     let body = json!({"id": openai::new_id("cmpl"), "object": "text_completion",
                                      "created": openai::now_unix(), "model": st.model,
                                      "system_fingerprint": st.fingerprint(),
-                                     "choices": [{"index": 0, "text": cut, "finish_reason": finish, "logprobs": null}],
+                                     "choices": [{"index": 0, "text": cut, "finish_reason": finish, "logprobs": logprobs}],
                                      "usage": openai::usage(prompt_tokens, generated)});
     crate::api_monitor::set_response(&rec, 200, &body);
     json_resp(StatusCode::OK, body)

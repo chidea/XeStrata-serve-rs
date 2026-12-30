@@ -1871,6 +1871,7 @@ mod tests {
                 prompt_tokens: 10,
                 generated: 3,
                 rejected: vec![],
+                lp: vec![],
             },
             &mut out,
         );
@@ -1911,6 +1912,7 @@ mod tests {
                 prompt_tokens: 4,
                 generated: 2,
                 rejected: vec![],
+                lp: vec![],
             },
             &mut out,
         );

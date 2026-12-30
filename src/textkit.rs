@@ -79,6 +79,13 @@ impl TextKit {
         self.tok.stop_ids()
     }
 
+    /// `tok.token_bytes(id)` (`LogprobEntries.raw` server.py:11179-11180): the vocabulary
+    /// entry's own bytes (the byte alphabet or the `<0xNN>` escape), for a logprob entry's
+    /// `"bytes"`.
+    pub fn token_bytes(&self, id: i32) -> Result<Vec<u8>, String> {
+        self.tok.token_bytes(id)
+    }
+
     /// textkit.py:60-98: the tokenizer by path shape, then the template
     /// (`--template` > RAD-embedded > `third_party/nonfree` fallback).
     pub fn new(

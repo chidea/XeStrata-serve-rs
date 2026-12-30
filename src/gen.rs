@@ -31,6 +31,11 @@ pub enum GenMsg {
         /// declared tool, as `[{"name": nm, "reason": "undeclared"}]`; empty when the
         /// parser read every block (`unread == 0`) or named none.
         rejected: Vec<Value>,
+        /// `own_lp_lines` (server.py:2718-2732) as `_pump` :1657-1658 queued them: this
+        /// request's `(last_t, LP line)` deque, `last_t` the id of the `T` line before the
+        /// line (:1666, `None` when none preceded it). Empty when the request did not ask
+        /// for logprobs (`top_logprobs(req)` is None, :2720).
+        lp: Vec<(Option<u32>, String)>,
     },
     Error(String),
 }
@@ -426,19 +431,59 @@ pub async fn run_gen(
         .unwrap_or(0.0);
     let mut first_token: Option<f64> = None;
     let stop_ids = st.stop_ids.clone();
+    // `own_lp_lines` (server.py:2718-2732): only a request that asked for logprobs gets
+    // the engine's `LP` lines of its own; `_pump` (:1625-1676) then holds each `T <id>`
+    // until the line after it is read, so a token is never spelled before its logprob is
+    // queued beside it.
+    let want_lp = engine::top_logprobs(req).is_some();
     // `cache_inspector.record` (:9940) needs this request's ids after the spawn moves
     // the task into the runtime (`'static`).
     let ids = ids.to_vec();
     let (tx, rx) = tokio::sync::mpsc::channel::<GenMsg>(64);
     tokio::spawn(async move {
         let mut stop_hit = false;
+        // `_pump` (server.py:1625-1676): `last_t` is the id of the last `T` line (:1666),
+        // `held` the `T` line waiting for the line after it (:1669-1671), `lp_lines` the
+        // `(last_t, line)` deque `:1657-1658` appends. `q` re-injects the released token
+        // ahead of the line that released it (`:1636`), keeping the read-before-release
+        // order the Python queue write gives.
         // `raw_ids` (server.py:8689/8694): every engine token fed to the parse session;
         // the stop branch (`:8684-8690`) sets `finish = "stop"` and breaks WITHOUT
         // appending the closer, which `parse_finish`'s flush then never re-emits as
         // content (the `:10139-10141` completions rule).
+        let mut held: Option<u32> = None;
+        let mut last_t: Option<u32> = None;
+        let mut lp_lines: Vec<(Option<u32>, String)> = Vec::new();
+        let mut q: std::collections::VecDeque<EngEvent> = std::collections::VecDeque::new();
         loop {
-            match engine.next().await {
-                Ok(Some(EngEvent::Token(t))) => {
+            let ev = match q.pop_front() {
+                Some(ev) => ev,
+                None => match engine.next_lp().await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) | Err(_) => {
+                        let _ = tx.send(GenMsg::Error("the engine exited".into())).await;
+                        break;
+                    }
+                },
+            };
+            if held.is_some() && !matches!(ev, EngEvent::Lp(_)) {
+                // `if held is not None and not line.startswith("LP "): lines.put(held);
+                // held = None` (:1635-1637): the token is released (it gets no entry)
+                // before the non-LP line is handled.
+                q.push_front(EngEvent::Token(held.take().unwrap()));
+                q.push_back(ev);
+                continue;
+            }
+            match ev {
+                EngEvent::Token(t) => {
+                    // `last_t = int(line[2:])` (:1664-1666)
+                    last_t = Some(t);
+                    if want_lp {
+                        // `if getattr(self.lp_lines, "owner", None) is not None: held =
+                        // line; continue` (:1669-1671)
+                        held = Some(t);
+                        continue;
+                    }
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs_f64())
@@ -477,9 +522,19 @@ pub async fn run_gen(
                         }
                     }
                 }
-                Ok(Some(EngEvent::Progress {
+                EngEvent::Lp(line) => {
+                    // `self.lp_lines.append((last_t, line))` (:1657), then the held token
+                    // is released once the pair is queued (:1658-1659).
+                    if want_lp {
+                        lp_lines.push((last_t, line));
+                    }
+                    if let Some(t) = held.take() {
+                        q.push_back(EngEvent::Token(t));
+                    }
+                }
+                EngEvent::Progress {
                     read, total, tok_s, ..
-                })) => {
+                } => {
                     live_read.store(read, std::sync::atomic::Ordering::Relaxed);
                     live_total.store(total, std::sync::atomic::Ordering::Relaxed);
                     live_prefill_bits.store(tok_s.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -488,11 +543,11 @@ pub async fn run_gen(
                         continue;
                     }
                 }
-                Ok(Some(EngEvent::Reused(_))) => {}
+                EngEvent::Reused(_) => {}
                 // BADM/YIELDED belong to batch admissions (server.py:2325/2329); the
                 // single-slot drive never sees them before DONE, so ignore.
-                Ok(Some(EngEvent::BadM { .. })) | Ok(Some(EngEvent::Yielded { .. })) => {}
-                Ok(Some(EngEvent::Done(info))) => {
+                EngEvent::BadM { .. } | EngEvent::Yielded { .. } => {}
+                EngEvent::Done(info) => {
                     // `finish = "stop"` (server.py:10140/8687): the closer `T` line set the
                     // flag, so the row and the route report "stop" even if the DONE word
                     // differs.
@@ -562,16 +617,13 @@ pub async fn run_gen(
                             prompt_tokens: info.prompt_tokens,
                             generated: info.generated,
                             rejected,
+                            lp: lp_lines,
                         })
                         .await;
                     break;
                 }
-                Ok(Some(EngEvent::Error(msg))) => {
+                EngEvent::Error(msg) => {
                     let _ = tx.send(GenMsg::Error(msg)).await;
-                    break;
-                }
-                Ok(None) | Err(_) => {
-                    let _ = tx.send(GenMsg::Error("the engine exited".into())).await;
                     break;
                 }
             }
@@ -693,9 +745,27 @@ pub fn collect(
     content: &mut String,
     reasoning: &mut String,
     calls: &mut Vec<Value>,
+    mut lps: Option<&mut engine::LogprobEntries>,
 ) {
     for e in events.as_array().into_iter().flatten() {
         let Some(d) = stream.delta(&e) else { continue };
+        // `openai_chunks` (server.py:11287-11293): the entries whose tokens spell this
+        // delta's text, the thinking's under reasoning_content, the answer's under
+        // content (`if got:` keeps an empty piece from adding a key).
+        if let Some(lp) = lps.as_mut() {
+            if let Some(t) = d.get("reasoning_content").and_then(|v| v.as_str()) {
+                let got = lp.spell(t);
+                if !got.is_empty() {
+                    lp.reasoning.extend(got);
+                }
+            }
+            if let Some(t) = d.get("content").and_then(|v| v.as_str()) {
+                let got = lp.spell(t);
+                if !got.is_empty() {
+                    lp.content.extend(got);
+                }
+            }
+        }
         if let Some(t) = d.get("content").and_then(|v| v.as_str()) {
             content.push_str(t);
         }
@@ -1129,6 +1199,7 @@ mod tests {
             &mut content,
             &mut reasoning,
             &mut calls,
+            None,
         );
         assert_eq!(content, "done now");
         assert_eq!(

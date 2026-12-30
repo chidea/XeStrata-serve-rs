@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::process::Stdio;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
@@ -54,6 +54,11 @@ pub enum Event {
         slot: i64,
         tokens: i64,
     },
+    /// `LP <lp> [id:lp ...]`: the engine's raw full-vocabulary natural logprobs beside the
+    /// `T <id>` token before it (`StrataEngine._pump` server.py:1657-1658). `next()` ignores
+    /// it (its `parse_line` returns `None`); `next_lp()` surfaces it so `run_gen` can keep it
+    /// beside the token's id for `LogprobEntries`.
+    Lp(String),
 }
 
 /// `v.lstrip("-").isdigit()` (card_lease.py:113): digits after leading `-` signs.
@@ -180,11 +185,58 @@ impl Engine {
         Ok(None)
     }
 
+    /// `next()` plus the `LP ` line `parse_line` ignores: `run_gen`'s drive needs the
+    /// engine's logprob line beside the `T <id>` token before it (`_pump` server.py:1657),
+    /// so it reads through this instead of `next()`. Blanks and other stray lines still
+    /// `continue` past, and only a real EOF yields `None`.
+    pub async fn next_lp(&mut self) -> std::io::Result<Option<Event>> {
+        while let Some(line) = self.lines.next_line().await? {
+            if let Some(ev) = parse_line_lp(&line) {
+                return Ok(Some(ev));
+            }
+        }
+        Ok(None)
+    }
+
     /// The next raw line, for the control answers `parse_line` does not surface (`VRAM k=v`,
     /// `EVICTED ...`, `EVICT_STATUS ...`, `SLEEP k=v`, `WAKE k=v`); `None` at EOF.
     pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
         self.lines.next_line().await
     }
+}
+
+/// `parse_line` plus the `LP ` line: `Some(Event::Lp(line))` when the line starts with
+/// `"LP "` (`_pump` server.py:1654 checks `line.startswith("LP ")`), else `parse_line`'s.
+pub fn parse_line_lp(line: &str) -> Option<Event> {
+    match parse_line(line) {
+        Some(ev) => Some(ev),
+        None if line.starts_with("LP ") => Some(Event::Lp(line.to_string())),
+        None => None,
+    }
+}
+
+/// `parse_raw_lp_line` (server.py:10687-10699): one engine `LP <chosen_lp> [id:lp ...]` line
+/// as raw full-vocabulary natural logprobs (no renormalisation). `None` when the line has no
+/// value field (`len(fields) < 2`), a field does not parse as a number (`int()`/`float()`
+/// raising `ValueError`), or a value is not finite: `nan`, MSVC's `-nan(ind)`, a line cut
+/// mid-write.
+pub fn parse_lp(line: &str) -> Option<(f64, Vec<(i32, f64)>)> {
+    let fields: Vec<&str> = line.split_whitespace().collect(); // `line.split()`
+    if fields.len() < 2 {
+        return None;
+    }
+    let chosen_lp: f64 = fields[1].parse().ok()?;
+    let mut alts: Vec<(i32, f64)> = Vec::with_capacity(fields.len() - 2);
+    for x in &fields[2..] {
+        // `x.partition(":")` (:10694): the id before the first colon, the value after it;
+        // a field with no colon gives `float("")` -> ValueError -> None.
+        let (i, v) = x.split_once(':')?;
+        alts.push((i.parse().ok()?, v.parse().ok()?));
+    }
+    if !chosen_lp.is_finite() || !alts.iter().all(|(_, v)| v.is_finite()) {
+        return None;
+    }
+    Some((chosen_lp, alts))
 }
 
 /// One protocol line -> an event (`T id`, `PP read total ms tok_s`, `RESUME n`, `DONE ...`,
@@ -580,7 +632,7 @@ fn b64(data: &[u8]) -> String {
 }
 
 /// `top_logprobs()` (server.py:9880): the K of `logprobs=K`, or None when the request did not ask.
-fn top_logprobs(req: &Value) -> Option<i64> {
+pub(crate) fn top_logprobs(req: &Value) -> Option<i64> {
     match req.get("logprobs") {
         Some(Value::Bool(true)) => Some(
             int(req.get("top_logprobs"))
@@ -593,7 +645,7 @@ fn top_logprobs(req: &Value) -> Option<i64> {
 }
 
 /// `allowed_ids()` (server.py:9892): the ids a caller named, or [].
-fn allowed_ids(req: &Value) -> Vec<i64> {
+pub(crate) fn allowed_ids(req: &Value) -> Vec<i64> {
     match req.get("allowed_token_ids") {
         Some(Value::Array(ids)) => ids
             .iter()
@@ -601,6 +653,205 @@ fn allowed_ids(req: &Value) -> Vec<i64> {
             .filter(|x| *x >= 0)
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// `_renormalised` (server.py:11215-11229): only the named `allowed` ids, normalised over
+/// them so they sum to 1, most likely first. The chosen token goes back among them when the
+/// caller named it and the line did not list it (named alone it is the whole distribution,
+/// logprob 0); a line with none of the named ids gives no alternatives `[]`, and the entry
+/// keeps the chosen token's own logprob (:11207).
+fn renormalised(allowed: &[i32], t: i32, lp: f64, alts: Vec<(i32, f64)>) -> Vec<(i32, f64)> {
+    let mut alts: Vec<(i32, f64)> = alts
+        .into_iter()
+        .filter(|(i, _)| allowed.contains(i))
+        .collect();
+    if allowed.contains(&t) && alts.iter().all(|(i, _)| *i != t) {
+        alts.insert(0, (t, lp));
+    }
+    if alts.is_empty() {
+        return alts;
+    }
+    let mx = alts
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lse = mx + alts.iter().map(|(_, v)| (v - mx).exp()).sum::<f64>().ln();
+    alts.iter_mut().for_each(|(_, v)| *v -= lse);
+    // `sorted(key=lambda x: -x[1])` (:11228): a stable sort, most likely first.
+    alts.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    alts
+}
+
+/// `LogprobEntries` (server.py:11131-11229): the engine's `LP` lines as OpenAI's
+/// `logprobs.content` entries.
+///
+/// Each entry's `"token"` is the text the token completes (`self.inc.decode(raw(t))`,
+/// :11204: `codecs.getincrementaldecoder("utf-8")(errors="replace")` holds a trailing
+/// partial sequence for the next token, so a character split across tokens lands in the
+/// token that finishes it and the tokens, joined, spell the reply); `"bytes"` are the
+/// token's own bytes (`raw()` :11178-11181, `tok.token_bytes`). A line with no token before
+/// it or with the stop token gives no entry (:11195-11197, the closer ends the reply), and
+/// one whose values are not finite gives none either (:11201 re-check). `allowed`
+/// (`allowed_token_ids`, :11211/:11215-11229) filters the alternatives and renormalises
+/// them over the named ids.
+pub struct LogprobEntries<'a> {
+    kit: &'a mut crate::textkit::TextKit,
+    stop_ids: &'a [u32],
+    allowed: Vec<i32>,
+    /// `self.inc` (:11141): the incremental decoder's held trailing partial sequence.
+    inc: Vec<u8>,
+    /// `self.pending` (:11142): entries read but not yet given to a piece of text.
+    pending: Vec<Value>,
+    /// `own_lp_lines` (server.py:2718-2732) as `_pump` :1657-1658 queued them: this
+    /// request's `(last_t, line)` deque (:1666), the id `None` for a line with no `T`
+    /// token before it.
+    lines: std::collections::VecDeque<(Option<u32>, String)>,
+    /// `lps["content"]` / `lps["reasoning_content"]` (`openai_collect` :11535).
+    pub content: Vec<Value>,
+    pub reasoning: Vec<Value>,
+}
+
+impl<'a> LogprobEntries<'a> {
+    pub fn new(
+        kit: &'a mut crate::textkit::TextKit,
+        stop_ids: &'a [u32],
+        allowed: Vec<i64>,
+        lines: Vec<(Option<u32>, String)>,
+    ) -> Self {
+        Self {
+            kit,
+            stop_ids,
+            allowed: allowed.into_iter().map(|i| i as i32).collect(),
+            inc: Vec::new(),
+            pending: Vec::new(),
+            lines: lines.into(),
+            content: Vec::new(),
+            reasoning: Vec::new(),
+        }
+    }
+
+    /// `raw()` (server.py:11178-11181): `tok.token_bytes(t)`, the vocabulary entry's own
+    /// bytes (the byte alphabet or the `<0xNN>` escape), for `"bytes"`.
+    fn raw(&self, t: i32) -> Vec<u8> {
+        self.kit.token_bytes(t).unwrap_or_default()
+    }
+
+    /// `self.inc.decode(bytes)` (:11204, :11210): `codecs.getincrementaldecoder("utf-8")
+    /// (errors="replace")` without its final flush - a trailing partial sequence waits for
+    /// the next token, an invalid unit becomes one U+FFFD.
+    fn inc_decode(&mut self, bytes: &[u8]) -> String {
+        let mut data = std::mem::take(&mut self.inc);
+        data.extend_from_slice(bytes);
+        let mut out = String::new();
+        let mut i = 0;
+        while i < data.len() {
+            match std::str::from_utf8(&data[i..]) {
+                Ok(s) => {
+                    out.push_str(s);
+                    i = data.len();
+                }
+                Err(e) => {
+                    let up = e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&data[i..i + up]).unwrap_or(""));
+                    i += up;
+                    match e.error_len() {
+                        Some(n) => {
+                            out.push('\u{FFFD}');
+                            i += n;
+                        }
+                        // `None`: the truncated tail is the partial sequence, held for the
+                        // next token.
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.inc = data.split_off(i);
+        out
+    }
+
+    /// `take()` (server.py:11186-11213): every queued line as an entry, in order.
+    pub fn take(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some((t, line)) = self.lines.pop_front() {
+            // `if t is None or t in self.stop_ids: continue` (:11195-11197)
+            let Some(t) = t else { continue };
+            if self.stop_ids.contains(&(t as u32)) {
+                continue;
+            }
+            let t = t as i32;
+            // :11201: a line re-parsed as non-finite or malformed gives no entry.
+            let Some((lp, alts)) = parse_lp(&line) else {
+                continue;
+            };
+            let b = self.raw(t);
+            let token = self.inc_decode(&b);
+            let mut e = json!({
+                "token": token,
+                "logprob": lp,
+                "bytes": b,
+                "top_logprobs": [],
+            });
+            let alts = if self.allowed.is_empty() {
+                alts
+            } else {
+                let alts = renormalised(&self.allowed, t, lp, alts);
+                // :11207 `e["logprob"] = next((v for i, v in alts if i == t), lp)`
+                e["logprob"] = json!(alts
+                    .iter()
+                    .find(|(i, _)| *i == t)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(lp));
+                alts
+            };
+            for (i, v) in alts {
+                // :11210-11211: the alternative's bytes, decoded utf-8 (errors="replace").
+                let alt = self.raw(i);
+                e["top_logprobs"].as_array_mut().unwrap().push(json!({
+                    "token": String::from_utf8_lossy(&alt),
+                    "logprob": v,
+                    "bytes": alt,
+                }));
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    /// `spell()` (server.py:11149-11171): the entries whose tokens spell `text`, the next
+    /// piece of the reply - both ends of the range fall on token boundaries. Anything left
+    /// over when no such range exists is flushed whole (`out, self.pending = self.pending,
+    /// []`, :11171), so a piece the parser rewrites (a tool-call block projected to a call)
+    /// still accounts for every entry.
+    pub fn spell(&mut self, text: &str) -> Vec<Value> {
+        let taken = self.take();
+        self.pending.extend(taken);
+        let joined: String = self
+            .pending
+            .iter()
+            .map(|e| e["token"].as_str().unwrap_or(""))
+            .collect();
+        let mut at: Vec<usize> = Vec::with_capacity(self.pending.len() + 1);
+        at.push(0);
+        for e in self.pending.iter() {
+            let n = at[at.len() - 1] + e["token"].as_str().unwrap_or("").len();
+            at.push(n);
+        }
+        let mut i = joined.find(text);
+        while let Some(pos) = i {
+            if text.is_empty() {
+                break; // `while i >= 0 and text:` (:11157)
+            }
+            if let Some(a) = at.iter().position(|&x| x == pos) {
+                let end = pos + text.len();
+                if let Some(b) = (a + 1..at.len()).find(|&j| at[j] == end) {
+                    return self.pending.drain(a..b).collect();
+                }
+            }
+            i = joined[pos + 1..].find(text).map(|j| pos + 1 + j);
+        }
+        std::mem::take(&mut self.pending)
     }
 }
 
@@ -1032,6 +1283,104 @@ mod tests {
             ),
             "GENI 128 temperature=0.7 img_keys=ab12,cd34 /tmp/vision/req-abc123.sve 1,23\n"
         );
+    }
+
+    /// `parse_raw_lp_line` (server.py:10687-10699): the head value and the `id:lp` pairs;
+    /// `nan`, MSVC's `-nan(ind)`, a line cut at `7` (no colon, `float("")` ValueError) and
+    /// a short line give `None`.
+    #[test]
+    fn parse_lp_finite_nan_cut_short() {
+        assert_eq!(
+            parse_lp("LP -0.5 7:1.0 9:-2.0"),
+            Some((-0.5, vec![(7, 1.0), (9, -2.0)]))
+        );
+        assert_eq!(parse_lp("LP -0.5"), Some((-0.5, vec![])));
+        assert_eq!(parse_lp("LP"), None); // `len(fields) < 2`
+        assert_eq!(parse_lp("LP nan"), None);
+        assert_eq!(parse_lp("LP -nan(ind)"), None); // Rust: not a float -> None
+        assert_eq!(parse_lp("LP -0.5 7:nan"), None); // an alt's value is not finite
+        assert_eq!(parse_lp("LP -0.5 7"), None); // `float("")` -> ValueError
+        assert_eq!(parse_lp("LP -0.5 x:1.0"), None); // `int("x")` -> ValueError
+    }
+
+    /// `take()` (server.py:11186-11213): `codecs.getincrementaldecoder("utf-8")` lands a
+    /// character split across two tokens in the token that finishes it (the joined tokens
+    /// spell the reply), `"bytes"` are the token's own bytes (`raw()` :11178-11181), and
+    /// the stop token gives no entry (`t in self.stop_ids`, :11195-11197).
+    #[test]
+    fn logprob_entries_split_char_and_stop() {
+        use crate::textkit::TextKit;
+        let kit = &mut TextKit::fake();
+        let mut lps = LogprobEntries::new(
+            kit,
+            &[2u32],
+            vec![],
+            vec![
+                (Some(195), "LP -0.1 195:-0.1".to_string()), // 0xC3: half of "é"
+                (Some(169), "LP -0.2 169:-0.2".to_string()), // 0xA9 finishes the character
+                (Some(2), "LP -0.3 2:-0.3".to_string()),     // the closer ends the reply
+            ],
+        );
+        let e = lps.take();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0]["token"], json!("")); // the partial sequence waits for the next token
+        assert_eq!(e[0]["bytes"], json!([195u8]));
+        assert_eq!(e[0]["logprob"], json!(-0.1));
+        assert_eq!(e[1]["token"], json!("é"));
+        assert_eq!(e[1]["bytes"], json!([169u8]));
+        // no `allowed_token_ids`: the line's raw alts stay as they came
+        assert_eq!(e[1]["top_logprobs"].as_array().unwrap().len(), 1);
+    }
+
+    /// `_renormalised` (server.py:11215-11229): the alternatives are only the named ids,
+    /// renormalised so they sum to 1 and sort most likely first, the chosen id named but
+    /// unlisted goes back among them (named alone it is the whole distribution, logprob 0),
+    /// and a line with none of the named ids gives `[]` with the entry keeping its own
+    /// logprob (:11207).
+    #[test]
+    fn logprob_entries_allowed_renormalised() {
+        use crate::textkit::TextKit;
+        let kit = &mut TextKit::fake();
+        let mut lps = LogprobEntries::new(
+            kit,
+            &[],
+            vec![7, 9],
+            vec![(Some(7), "LP -0.5 9:-1.0 7:0.0".to_string())],
+        );
+        let e = lps.take();
+        let tops = e[0]["top_logprobs"].as_array().unwrap();
+        assert_eq!(tops.len(), 2);
+        let sum: f64 = tops
+            .iter()
+            .map(|t| t["logprob"].as_f64().unwrap().exp())
+            .sum();
+        assert!((sum - 1.0).abs() < 1e-9);
+        assert!(tops[0]["logprob"].as_f64().unwrap() >= tops[1]["logprob"].as_f64().unwrap());
+        // :11207 `e["logprob"] = next((v for i, v in alts if i == t), lp)`: the chosen id's
+        // renormalised value, `0 - ln(exp(0) + exp(-1))`.
+        assert!((e[0]["logprob"].as_f64().unwrap() + (1.0f64 + (-1.0f64).exp()).ln()).abs() < 1e-9);
+
+        // the chosen id named but unlisted: re-added, and alone it is the whole distribution
+        let mut lps = LogprobEntries::new(
+            kit,
+            &[],
+            vec![7],
+            vec![(Some(7), "LP -0.5 9:0.0".to_string())],
+        );
+        let e = lps.take();
+        assert_eq!(e[0]["logprob"], json!(0.0));
+        assert_eq!(e[0]["top_logprobs"].as_array().unwrap().len(), 1);
+
+        // none of the named ids on the line: `[]`, the entry keeps its own logprob
+        let mut lps = LogprobEntries::new(
+            kit,
+            &[],
+            vec![5, 6],
+            vec![(Some(7), "LP -0.5 7:0.0".to_string())],
+        );
+        let e = lps.take();
+        assert_eq!(e[0]["logprob"], json!(-0.5));
+        assert_eq!(e[0]["top_logprobs"], json!([]));
     }
 
     /// A stray non-protocol line on the engine's stdout (an `LP ...`, a blank) must not

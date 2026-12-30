@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::engine::sampling_keys;
+use crate::engine::{self, sampling_keys};
 use crate::gen::{collect, run_gen, CallStream, GenMsg};
 use crate::openai::{self, ChunkIds};
 use crate::routes::{authorized, deny, json_resp, sidecar, sidecar_error, AppState, LastPrompt};
@@ -394,12 +394,16 @@ pub async fn chat(
                             }
                         }
                         GenMsg::Progress => items.push(SseEvent::default().comment("keep-alive")),
+                        // `lp` is not projected: this port keeps logprobs non-stream only
+                        // (a new GenMsg variant would break the anthropic/responses
+                        // matches, outside this port's file set).
                         GenMsg::Finish {
                             finish,
                             events,
                             prompt_tokens,
                             generated,
                             rejected,
+                            ..
                         } => {
                             for e in events.as_array().into_iter().flatten() {
                                 if let Some(d) = cs.delta(&e) {
@@ -490,11 +494,23 @@ pub async fn chat(
             let (mut prompt_tokens, mut generated) = (0i64, 0i64);
             let mut err: Option<String> = None;
             let mut cs = CallStream::default();
+            // `openai_chunks` (server.py:11283): `LogprobEntries` only for a request that
+            // asked (`top_logprobs(req) is not None`); its `LP` lines ride the finish
+            // message. The run task holds the kit lock until it sends, so the guard is
+            // taken here, after the finish arrived.
+            let want_lp = engine::top_logprobs(&req).is_some();
+            let mut kit_guard: Option<tokio::sync::OwnedMutexGuard<crate::textkit::TextKit>> = None;
+            let mut lps: Option<engine::LogprobEntries> = None;
             while let Some(msg) = rxs.recv().await {
                 match msg {
-                    GenMsg::Events(events) => {
-                        collect(events, &mut cs, &mut content, &mut reasoning, &mut calls)
-                    }
+                    GenMsg::Events(events) => collect(
+                        events,
+                        &mut cs,
+                        &mut content,
+                        &mut reasoning,
+                        &mut calls,
+                        lps.as_mut(),
+                    ),
                     GenMsg::Progress => {}
                     GenMsg::Finish {
                         finish: f,
@@ -502,8 +518,25 @@ pub async fn chat(
                         prompt_tokens: pt,
                         generated: g,
                         rejected,
+                        lp,
                     } => {
-                        collect(events, &mut cs, &mut content, &mut reasoning, &mut calls);
+                        if want_lp {
+                            kit_guard = Some(st.kit.clone().lock_owned().await);
+                            lps = Some(engine::LogprobEntries::new(
+                                kit_guard.as_mut().unwrap(),
+                                &st.stop_ids,
+                                engine::allowed_ids(&req),
+                                lp,
+                            ));
+                        }
+                        collect(
+                            events,
+                            &mut cs,
+                            &mut content,
+                            &mut reasoning,
+                            &mut calls,
+                            lps.as_mut(),
+                        );
                         finish = cs.finish_reason(&f);
                         prompt_tokens = pt;
                         generated = g;
@@ -536,8 +569,22 @@ pub async fn chat(
             if !calls.is_empty() {
                 message["tool_calls"] = Value::Array(calls);
             }
+            // `openai_collect` (server.py:11576-11579): the object carries "content" and,
+            // when thinking produced entries, "reasoning_content"; the port's standing key
+            // stays null when the request did not ask or no entry survived.
+            let logprobs = match lps {
+                Some(l) if !l.content.is_empty() || !l.reasoning.is_empty() => {
+                    let mut o = serde_json::Map::new();
+                    o.insert("content".to_string(), json!(l.content));
+                    if !l.reasoning.is_empty() {
+                        o.insert("reasoning_content".to_string(), json!(l.reasoning));
+                    }
+                    Value::Object(o)
+                }
+                _ => Value::Null,
+            };
             choices.push(
-                json!({"index": k, "message": message, "finish_reason": finish, "logprobs": null}),
+                json!({"index": k, "message": message, "finish_reason": finish, "logprobs": logprobs}),
             );
         }
         let mut body = json!({"id": openai::new_id("chatcmpl"), "object": "chat.completion",
