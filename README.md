@@ -82,7 +82,7 @@ Implemented routes, as registered in `src/routes.rs`:
 
 | Group | Routes |
 |---|---|
-| Health / status | `GET /health`, `GET /api/health`, `GET /status`, `GET /v1/status`, `GET /v1/capabilities`, `GET /slots`, `GET /props` |
+| Health / status | `GET /health`, `GET /api/health`, `GET /status`, `GET /v1/status`, `GET /v1/capabilities`, `GET /slots`, `POST /slots/{id}?action=save|restore`, `GET /props` |
 | Models | `GET /v1/models`, `GET /v1/models/{id}` |
 | Generation | `POST /v1/chat/completions` (template render + encode in-process, `GEN` loop, SSE chunks with `role` first / `reasoning_content` / `tool_calls` / `finish_reason` / `data: [DONE]` / 10 s keep-alive, non-stream body with `usage`, `n` fan-out), `POST /v1/completions` (`prompt` string/string[]/token-ids, `stop` cut, `text_completion` body) |
 | Tokenizer | `POST /tokenize`, `POST /detokenize` |
@@ -124,7 +124,7 @@ Implemented routes, as registered in `src/routes.rs`:
   404 when `restore` names no saved file.
 - The `--batch` `BGEN` slot state model (`src/batch.rs`: `BGEN`/`BT`/`BDONE`/
   `BADM`/`BSTOP`, `SLOT_PARK_S=2.0`, `BGEN_REFUSALS_MAX=6`) and the async
-  `run_batched` drive loop (`src/gen.rs:1072`: the solo leg, the `pick_slot`
+  `run_batched` drive loop (`src/gen.rs:1125`: the solo leg, the `pick_slot`
   -> `BGEN` -> `BADM` admit, the per-slot `BT`/`BDONE` read through
   `AppState.slot_rx`, and `BSTOP`) are ported, and `Engine::spawn` builds one
   slot queue per `INFO batch_slots=N`. `run_gen` now fans out to `run_batched`
