@@ -310,6 +310,24 @@ pub async fn run_gen(
             let _ = std::fs::remove_file(p);
         }
     };
+    // `par = bool(getattr(self.engine, "batch", 0) ...)` (server.py:9204): when the engine
+    // advertises `INFO batch_slots=N` (N > 0), `Service.run` drives `generate_batched`
+    // (:3416) instead of `generate`.  `Engine::spawn` records N in `AppState.batch`, so the
+    // route's single `run_gen` entry fans out to `run_batched` here — no route change, and
+    // a solo engine (batch == 0) keeps the original path.
+    if st.batch.lock().await.batch > 0 {
+        return run_batched(
+            Arc::clone(st),
+            req,
+            tools,
+            ids,
+            keys,
+            max_new,
+            embeddings_path.as_deref(),
+            None,
+        )
+        .await;
+    }
     // Item 3 safety net (the oracle has none): a wedged request holds `st.engine`/`st.kit`
     // for its whole life, so every later request would block at admission forever. Bound
     // each lock with `ADMIT_WAIT_S` (the same `batch_take_control` bound, :697) and answer

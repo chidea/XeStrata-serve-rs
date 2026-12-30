@@ -113,21 +113,27 @@ Implemented routes, as registered in `src/routes.rs`:
   `allowed_token_ids` renormalisation), but non-stream only: the oracle
   streams logprobs per delta (`openai_chunks`), which needs a `GenMsg`
   variant this port does not add.
-- `ARENA DROP`, `SAVE`/`RESTORE`, and `HELPER` control flows are ported
-  (`src/cache.rs`) but have no oracle call site in this port yet (no
-  `KeptArena` image unload, no `--slot-save-path` flag, no card_lease
-  multi-card layer), so they are `pub` engine-level orchestration awaiting a
-  caller.
+- `ARENA DROP` and `HELPER` are ported (`src/cache.rs`: `arena_drop`,
+  `helper`) but have no oracle call site in this port yet (no `KeptArena`
+  image unload, no card_lease multi-card layer), so they stay `pub` engine-level
+  orchestration awaiting a caller. `SAVE`/`RESTORE` (`session_file`) now has its
+  call site: `--slot-save-path DIR` (`main.rs:363` -> `AppState.slot_save_path`)
+  gates `POST /slots/{id}?action=save|restore {"filename": NAME}`
+  (`routes.rs:slot_action`, server.py:6674-6757) — 501 when the flag is unset or
+  the engine runs parallel requests (#465), 400 for a bad slot/action/filename,
+  404 when `restore` names no saved file.
 - The `--batch` `BGEN` slot state model (`src/batch.rs`: `BGEN`/`BT`/`BDONE`/
   `BADM`/`BSTOP`, `SLOT_PARK_S=2.0`, `BGEN_REFUSALS_MAX=6`) and the async
   `run_batched` drive loop (`src/gen.rs:1072`: the solo leg, the `pick_slot`
   -> `BGEN` -> `BADM` admit, the per-slot `BT`/`BDONE` read through
   `AppState.slot_rx`, and `BSTOP`) are ported, and `Engine::spawn` builds one
-  slot queue per `INFO batch_slots=N`. The HTTP routes (`chat.rs`/
-  `completions.rs`) still dispatch `run_gen`, so no request reaches
-  `run_batched` yet: the solo-to-batch `STOP`-promotion is unit-tested at the
-  state-model level (`batch::tests`) but not covered end-to-end by a fake-
-  engine integration test. `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
+  slot queue per `INFO batch_slots=N`. `run_gen` now fans out to `run_batched`
+  when the engine advertises `batch_slots > 0` (`gen.rs:318`, mirroring
+  `par = bool(engine.batch)` at server.py:9204), so a `--batch` engine drives
+  every request through the batch loop. The solo-to-batch `STOP`-promotion gate
+  (`_may_go_solo`) and per-slot accounting are unit-tested (`batch::tests`);
+  the end-to-end promotion is not covered by a fake-engine integration test.
+  `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
 - Admission carries a bounded wait (`ADMIT_WAIT_S = 120 s`, no oracle
   constant — this port's safety net): `run_gen` and `batch_take_control`
   return a 503 `overloaded_error` instead of blocking forever on the

@@ -592,6 +592,37 @@ mod tests {
         assert_eq!(last.decode_ms, 125.5); // the admission's 5.0 + the slot's 120.5
     }
 
+    /// `_may_go_solo` (server.py:2670-2678): the solo->STOP->BGEN promotion gate. A request
+    /// decoding in a slot goes back to the solo path (engine copies the slot's session,
+    /// `INFO slot_cache=1`) only when it is ALONE now - exactly one `slot_busy` and nobody
+    /// `waiting` - with `left >= SOLO_AGAIN_MIN_LEFT` (32), fewer than `SOLO_AGAIN_MAX` (2)
+    /// prior promotions, no `.sve` embeddings, and the engine caching per-slot sessions. Two
+    /// busy slots prove per-slot concurrency blocks the promotion; each guard proves a case
+    /// that must NOT promote.
+    #[test]
+    fn may_go_solo_gates_the_stop_promotion() {
+        assert_eq!(SOLO_AGAIN_MAX, 2);
+        assert_eq!(SOLO_AGAIN_MIN_LEFT, 32);
+        let mut st = BatchState::from_info(&info(2));
+        // Not alone: two slots decoding -> no request promotes, both keep their BGEN slot.
+        st.slot_busy = vec![true, true];
+        assert!(!st.may_go_solo(64, 0, false, true));
+        // Alone now: one busy slot, nobody waiting -> the STOP->BGEN promotion is allowed.
+        st.slot_busy = vec![true, false];
+        st.waiting = 0;
+        assert!(st.may_go_solo(32, 0, false, true));
+        // A waiter (or a second busy slot) blocks it: the request stays in its BGEN slot.
+        st.waiting = 1;
+        assert!(!st.may_go_solo(64, 0, false, true));
+        st.waiting = 0;
+        // The other four guards each veto even when alone: too few tokens left, already
+        // promoted `SOLO_AGAIN_MAX` times, a combined `.sve` prompt, or no per-slot cache.
+        assert!(!st.may_go_solo(31, 0, false, true)); // left < SOLO_AGAIN_MIN_LEFT
+        assert!(!st.may_go_solo(64, 2, false, true)); // times >= SOLO_AGAIN_MAX
+        assert!(!st.may_go_solo(64, 0, true, true)); // embeddings
+        assert!(!st.may_go_solo(64, 0, false, false)); // !slot_cache
+    }
+
     /// `_park_slot` (server.py:2544-2559): a refused slot drops its claim, stays busy
     /// for `SLOT_PARK_S` (2.0 s) so the request picks another, and the deadline gives
     /// it back afterwards - never a 400 for the conversation (issue #1994).

@@ -98,6 +98,19 @@ pub struct AppState {
     /// design; the `_require_vision` gate (`:8347-8348`) answers `images are not
     /// available: {text_only}`.
     pub text_only: Option<String>,
+    /// `StrataEngine`'s `--batch` slot bookkeeping (`slot_busy`/`slot_held`/`slot_q` ...,
+    /// server.py:1562-1593): the shared state `run_batched` drives (src/batch.rs).
+    pub batch: Arc<Mutex<crate::batch::BatchState>>,
+    /// `self.ctl = threading.Lock()` (server.py:1594): the one request at a time may hold the
+    /// engine's control lines while `generate_batched` admits its `BGEN`.
+    pub ctl: Arc<tokio::sync::Mutex<()>>,
+    /// `self.slot_q[slot]` (server.py:1634-1638, :2481-2490): the per-slot `BT`/`BDONE`
+    /// queues `_pump` fills; mirrored from `Engine::slot_rx` so a batched drive reads its
+    /// slot with the 10 s timeout without holding the engine lock.
+    pub slot_rx: Vec<Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Option<String>>>>>,
+    /// `self.slot_save_path` (server.py:1582, `slot_save_dir` :6283-6295): the directory
+    /// `POST /slots/0?action=save|restore` reads and writes; `None` = the route answers 501.
+    pub slot_save_path: Option<String>,
 }
 
 impl AppState {
@@ -119,6 +132,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(models).options(opt204))
         .route("/v1/models/{id}", get(model_one).options(opt204))
         .route("/slots", get(slots).options(opt204))
+        .route("/slots/{id}", post(slot_action).options(opt204))
         .route("/props", get(props).options(opt204))
         .route(
             "/v1/completions",
@@ -756,6 +770,159 @@ async fn slots(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response 
     )
 }
 
+/// `_WIN_DEVICES` (server.py:6253): a name whose first dot-segment is one of these is a
+/// reserved Windows device (`NUL.txt`), rejected on Linux and Windows alike.
+fn win_device(stem: &str) -> bool {
+    const DEVICES: &[&str] = &[
+        "con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5",
+        "com6", "com7", "com8", "com9", "com¹", "com²", "com³", "lpt1", "lpt2", "lpt3", "lpt4",
+        "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt¹", "lpt²", "lpt³",
+    ];
+    DEVICES.contains(&stem)
+}
+
+/// `slot_filename_problem` (server.py:6256-6276): why `filename` is not one plain file name
+/// inside the slot save path (`None` when it is). No separator/drive/stream/device, no trailing
+/// dot or space, no control character, no leading dot, at most 200 bytes.
+fn slot_filename_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("must be a non-empty string");
+    }
+    if name.len() > 200 {
+        return Some("is too long (at most 200 bytes)");
+    }
+    if name.chars().any(|c| (c as u32) < 32 || c == '\u{7f}') {
+        return Some("must not contain control characters");
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+        return Some("must be a plain file name (no / \\ : * ? \" < > |)");
+    }
+    if name.starts_with('.') {
+        return Some("must not start with a dot");
+    }
+    if name.ends_with(['.', ' ']) {
+        return Some("must not end with a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    if win_device(&stem.to_lowercase()) {
+        return Some("names a Windows device");
+    }
+    None
+}
+
+/// The oracle's `error(code, message)` (server.py:6677-6679): `invalid_request_error` under 500,
+/// `server_error` at or above.
+fn slot_error(code: u16, message: impl Into<String>) -> Response {
+    let type_ = if code < 500 { "invalid_request_error" } else { "server_error" };
+    json_resp(
+        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        json!({"error": {"code": code, "message": message.into(), "type": type_}}),
+    )
+}
+
+/// `slot_action` (server.py:6674-6757): llama-server's `POST /slots/{id}?action=save|restore`
+/// `{"filename": NAME}` — the conversation the engine holds, to or from a file under
+/// `slot_save_path`. 501 when `--slot-save-path` is unset or the engine runs parallel requests
+/// (`batch > 0`, #465), 400 for a bad slot/action/filename, 404 when `restore` names no saved
+/// file, else 200 with the `session_file` figures. Holds the `st.ctl` FIFO (the oracle's
+/// `_turn()`) so a SAVE/RESTORE never interleaves with an admitted request.
+async fn slot_action(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxPath(slot): AxPath<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&st, &headers) {
+        return deny();
+    }
+    let dir = match &st.slot_save_path {
+        Some(d) => d.clone(),
+        None => {
+            return slot_error(
+                501,
+                "slot save/restore is disabled (start the server with --slot-save-path DIR)",
+            )
+        }
+    };
+    if st.batch.lock().await.batch > 0 {
+        return slot_error(
+            501,
+            "slot save/restore is not available with parallel requests (\"parallel\" / --batch)",
+        );
+    }
+    if slot != "0" {
+        return slot_error(400, "this server has one slot: 0");
+    }
+    let action = q.get("action").cloned().unwrap_or_default();
+    if action != "save" && action != "restore" {
+        return slot_error(400, "action must be save or restore");
+    }
+    let filename = match body.get("filename").and_then(|v| v.as_str()) {
+        Some(f) => f.to_string(),
+        None => return slot_error(400, "must be a non-empty string"),
+    };
+    if let Some(why) = slot_filename_problem(&filename) {
+        return slot_error(400, format!("filename {why}"));
+    }
+    let path = std::path::Path::new(&dir).join(&filename);
+    if action == "restore" && !path.exists() {
+        return slot_error(404, format!("no saved session named {filename}"));
+    }
+    // `self.last_request_at = time.time()` + `status["queued"] += 1` then `_turn()`: the idle
+    // unload counts this as activity, and the FIFO serialises it against a live request.
+    *st.last_request.lock().await = None;
+    let _turn = st.ctl.clone().lock_owned().await;
+    st.busy.store(true, Ordering::Relaxed);
+    let r = {
+        let mut engine = st.engine.lock().await;
+        crate::cache::session_file(&mut engine, &action, &path.to_string_lossy()).await
+    };
+    st.busy.store(false, Ordering::Relaxed);
+    *st.last_request.lock().await = None;
+    let r = match r {
+        Ok(v) => v,
+        Err(crate::cache::SessionError::Invalid(m)) => return slot_error(400, m),
+        Err(crate::cache::SessionError::Died(m)) => return slot_error(500, m),
+        Err(crate::cache::SessionError::Refused(refused)) => {
+            let mut body = json!({
+                "error": {
+                    "code": refused.status(),
+                    "message": refused.message,
+                    "type": if refused.status() < 500 { "invalid_request_error" } else { "server_error" },
+                    "kind": refused.kind,
+                }
+            });
+            if refused.published {
+                body["error"]["published"] = json!(true);
+            }
+            return json_resp(
+                StatusCode::from_u16(refused.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                body,
+            );
+        }
+    };
+    if action == "save" {
+        json_resp(
+            StatusCode::OK,
+            json!({
+                "id_slot": 0, "filename": filename,
+                "n_saved": r["tokens"], "n_written": r["bytes"],
+                "timings": {"save_ms": r["ms"]},
+            }),
+        )
+    } else {
+        json_resp(
+            StatusCode::OK,
+            json!({
+                "id_slot": 0, "filename": filename,
+                "n_restored": r["tokens"], "n_read": r["bytes"],
+                "timings": {"restore_ms": r["ms"]},
+            }),
+        )
+    }
+}
+
 /// GET /props (server.py:13422): the llama.cpp capability probe, as far as this port reaches —
 /// no config `sampling` layers, so `params` carries only `n_predict` (the shared max_tokens is
 /// absent here: -1). The template source/caps come from the text sidecar.
@@ -1058,7 +1225,13 @@ mod tests {
             live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        })
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+})
     }
 
     async fn capabilities_body(st: Arc<AppState>) -> Value {

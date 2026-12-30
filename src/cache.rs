@@ -144,8 +144,8 @@ async fn read_answer(
         let slice = left.max(Duration::from_millis(100)); // Python's max(0.1, deadline - now)
         let line = match tokio::time::timeout(slice, engine.next_line()).await {
             Err(_) => return Err(no_answer()),
-            Ok(Err(_)) | Ok(Ok(None)) => return Err(died("the engine ended")),
-            Ok(Ok(Some(line))) => line,
+            Ok(None) => return Err(died("the engine ended")),
+            Ok(Some(line)) => line,
         };
         let line = line.trim();
         if line.starts_with("ERR") {
@@ -386,10 +386,12 @@ fn parse_session_line(line: &str, want: &str, last_done: i64) -> SessionLine {
 /// `silence = 0` path (`left = None`, the wait is untimed), so `SWAIT`'s seconds are only
 /// bounds-checked.
 ///
-/// No port call site yet: the oracle's only caller is `slot_action` (server.py:6674-6757,
-/// `POST /slots/0?action=save|restore`), gated on `slot_save_path` (the `--slot-save-path` flag
-/// at :17138, the config key at :17688); this port's `main.rs` has no such flag and `routes.rs`
-/// registers only `GET /slots`, so the trigger does not exist here.
+/// The oracle's only caller is `slot_action` (server.py:6674-6757, `POST /slots/0?action=save|
+/// restore`), gated on `slot_save_path` (the `--slot-save-path` flag at :17138, the config key
+/// at :17688): this port's `main.rs:363` reads that config key into `AppState.slot_save_path`
+/// and `routes.rs` registers `POST /slots/{id}` (`slot_action`), so this sender now has its call
+/// site. The oracle also refuses with 501 when the engine runs parallel requests (`batch > 0`,
+/// #465) — the port mirrors that gate in `slot_action`.
 pub async fn session_file(
     engine: &mut Engine,
     action: &str,
@@ -415,9 +417,9 @@ pub async fn session_file(
     let mut last_done = -1; // `last_done = -1` before the loop (:3675)
     loop {
         let line = match engine.next_line().await {
-            Ok(Some(l)) => l,
+            Some(l) => l,
             // `line is None` -> EngineDied("the engine stopped unexpectedly (...)") (:3680)
-            Ok(None) | Err(_) => {
+            None => {
                 return Err(SessionError::Died(String::from(
                     "the engine stopped unexpectedly",
                 )));
