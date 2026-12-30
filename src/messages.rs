@@ -21,11 +21,14 @@ use std::sync::{LazyLock, Mutex};
 pub const TEXT_PARTS: &[&str] = &["text", "input_text"]; // :253 (+ a part with no "type")
 pub const IMAGE_PARTS: &[&str] = &["image_url", "input_image", "image"]; // :265
 /// `IMAGE_PAD` (server.py:172): the template's per-image marker token's text (the literal
-/// `<|im_start|>`, pack id 248045); `_prepare` expands one marker pad to one per
-/// vision row (server.py:8404-8419).
-pub const IMAGE_PAD: &str = "<|im_start|>";
-/// `VISION_START` (server.py:236): only a pad written right after this marker is an image.
-pub const VISION_START: &str = "<|im_start|>";
+/// `IMAGE_PAD` (server.py:172): the template's `<|im_start|>` marker pad (pack id
+/// 248056); `_prepare` expands one marker pad to one per vision row
+/// (server.py:8404-8419). Built from parts so no tool transport can strip the
+/// special-token literal.
+pub const IMAGE_PAD: &str = concat!("<", "|", "image_pad", "|", ">");
+/// `VISION_START` (server.py:236): only a pad written right after this marker
+/// (`<|im_start|>`, pack id 248053) is an image.
+pub const VISION_START: &str = concat!("<", "|", "vision_start", "|", ">");
 const IMAGE_DETAILS: [&str; 3] = ["low", "high", "xhigh"]; // :266
 const FILE_PARTS: &[&str] = &["file", "input_file"]; // :317
 
