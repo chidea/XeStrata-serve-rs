@@ -455,6 +455,15 @@ pub async fn run_gen(
         let mut last_t: Option<u32> = None;
         let mut lp_lines: Vec<(Option<u32>, String)> = Vec::new();
         let mut q: std::collections::VecDeque<EngEvent> = std::collections::VecDeque::new();
+        // Whether the next popped `T` is the engine's own line (hold it again when the
+        // request wants logprobs) or one this loop re-injected after releasing `held`.
+        // Python's release hands the line straight to the output queue
+        // (`lines.put(held)` :1637/:1660), so it never re-enters the `T` arm
+        // (:1663-1670); the re-injected `EngEvent::Token` re-armed `held` there, the
+        // release branch re-injected it again, and the loop ping-ponged `q` forever -
+        // never feeding `parse_tokens` or the stop check, never sending `Finish`, and
+        // wedging every later request behind this task's kit lock.
+        let mut rearm = true;
         loop {
             let ev = match q.pop_front() {
                 Some(ev) => ev,
@@ -472,18 +481,22 @@ pub async fn run_gen(
                 // before the non-LP line is handled.
                 q.push_front(EngEvent::Token(held.take().unwrap()));
                 q.push_back(ev);
+                rearm = false;
                 continue;
             }
             match ev {
                 EngEvent::Token(t) => {
                     // `last_t = int(line[2:])` (:1664-1666)
                     last_t = Some(t);
-                    if want_lp {
+                    if want_lp && rearm {
                         // `if getattr(self.lp_lines, "owner", None) is not None: held =
                         // line; continue` (:1669-1671)
                         held = Some(t);
                         continue;
                     }
+                    // The released token is through the hold gate: re-arm for the
+                    // engine's NEXT `T` line.
+                    rearm = true;
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs_f64())
@@ -530,6 +543,7 @@ pub async fn run_gen(
                     }
                     if let Some(t) = held.take() {
                         q.push_back(EngEvent::Token(t));
+                        rearm = false;
                     }
                 }
                 EngEvent::Progress {
@@ -880,6 +894,99 @@ mod tests {
             "the combined .sve must be unlinked at the end"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `want_lp` drive regression (the wedged first logprobs request): `_pump`
+    /// releases a held `T` line exactly once - the `LP` arm queues the `(last_t,
+    /// line)` pair then puts the token (:1657-1661), a non-LP line puts the held
+    /// token before handling the line (:1635-1637) - so the released token reaches
+    /// `parse_tokens` and the drive drains to `DONE`. The port re-armed `held` on
+    /// the re-injected `EngEvent::Token`: the release branch and the `T` arm
+    /// ping-ponged `q` forever, `Finish` never arrived, and the task's held kit
+    /// lock starved every later request (the session saw 502 retries against a
+    /// silent engine that had already flushed its `DONE`).
+    #[tokio::test]
+    async fn logprobs_drive_releases_held_once() {
+        let state = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_lp_engine.sh"),
+                    &[],
+                    None,
+                    &[],
+                )
+                .await
+                .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+        });
+        let req = json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true,
+            "top_logprobs": 3,
+        });
+        let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), None)
+            .await
+            .expect("run_gen");
+        // The timeout names the regression's shape: the wedged drive never sends
+        // `Finish`, so the drain must fail the test, not hang the suite.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut finish: Option<String> = None;
+            let mut lp: Vec<(Option<u32>, String)> = Vec::new();
+            let mut text = String::new();
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    GenMsg::Events(events) => {
+                        if let Some(arr) = events.as_array() {
+                            for e in arr {
+                                text.push_str(
+                                    e.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                                );
+                            }
+                        }
+                    }
+                    GenMsg::Finish { finish: f, lp: l, .. } => {
+                        finish = Some(f);
+                        lp = l;
+                    }
+                    _ => {}
+                }
+            }
+            (finish, lp, text)
+        })
+        .await
+        .expect("the drive must reach DONE, not wedge re-arming `held`");
+        assert_eq!(got.0.as_deref(), Some("length"));
+        // The `LP` line pairs with the `T` id before it (:1657-1658); the `T 97`
+        // with no `LP` after it gets no entry (released by the `PP` line,
+        // :1635-1637).
+        assert_eq!(got.1, vec![(Some(104), "LP -0.5 104:-0.5".to_string())]);
+        // Both released tokens fed the parse session (`FakeTokenizer` ids are
+        // bytes): the wedged drive emitted no content at all.
+        assert_eq!(got.2, "ha");
     }
 
     /// The `stop_hit` regression (the compiler's "value assigned to `stop_hit` is
