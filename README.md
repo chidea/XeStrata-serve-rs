@@ -119,11 +119,20 @@ Implemented routes, as registered in `src/routes.rs`:
   multi-card layer), so they are `pub` engine-level orchestration awaiting a
   caller.
 - The `--batch` `BGEN` slot state model (`src/batch.rs`: `BGEN`/`BT`/`BDONE`/
-  `BADM`/`BSTOP`, `SLOT_PARK_S`, `BGEN_REFUSALS_MAX`) is ported, but the
-  solo-to-batch `STOP`-promotion and the async `run_batched` line loop are
-  not wired: one generation stays in flight (single engine lock), like the
-  non-batch path of server.py; `stop` takes at most 4 strings
-  (`OPENAI_MAX_STOP`).
+  `BADM`/`BSTOP`, `SLOT_PARK_S=2.0`, `BGEN_REFUSALS_MAX=6`) and the async
+  `run_batched` drive loop (`src/gen.rs:1072`: the solo leg, the `pick_slot`
+  -> `BGEN` -> `BADM` admit, the per-slot `BT`/`BDONE` read through
+  `AppState.slot_rx`, and `BSTOP`) are ported, and `Engine::spawn` builds one
+  slot queue per `INFO batch_slots=N`. The HTTP routes (`chat.rs`/
+  `completions.rs`) still dispatch `run_gen`, so no request reaches
+  `run_batched` yet: the solo-to-batch `STOP`-promotion is unit-tested at the
+  state-model level (`batch::tests`) but not covered end-to-end by a fake-
+  engine integration test. `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
+- Admission carries a bounded wait (`ADMIT_WAIT_S = 120 s`, no oracle
+  constant — this port's safety net): `run_gen` and `batch_take_control`
+  return a 503 `overloaded_error` instead of blocking forever on the
+  `st.engine`/`st.kit`/`st.ctl` lock a wedged request holds; the drive loop's
+  rearm fix (`55c3fb5`) is unchanged.
 - `sampling_keys` emits the full oracle list (temperature, top_p, top_k 0..64
   clamp, min_p, penalties + `penalty_last_n=64`, seed, `think_temperature`,
   `no_repeat_ngram_size`, `draft=`, loop/tune/grammar/script/wss/flex,

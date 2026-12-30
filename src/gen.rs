@@ -4,7 +4,7 @@
 //! events out. The engine and sidecar locks are held for the whole generation (one
 //! generation in flight, like the non-batch path of server.py).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
-use crate::engine::{self, Event as EngEvent};
+use crate::batch::{self, BatchState};
+use crate::engine::{self, EngineInfo, Event as EngEvent};
 use crate::metrics;
 use crate::openai;
 use crate::routes::AppState;
@@ -309,8 +310,43 @@ pub async fn run_gen(
             let _ = std::fs::remove_file(p);
         }
     };
-    let mut engine = st.engine.clone().lock_owned().await;
-    let mut kit = st.kit.clone().lock_owned().await;
+    // Item 3 safety net (the oracle has none): a wedged request holds `st.engine`/`st.kit`
+    // for its whole life, so every later request would block at admission forever. Bound
+    // each lock with `ADMIT_WAIT_S` (the same `batch_take_control` bound, :697) and answer
+    // a 503 instead — the timed-out guard never materialises, so no lock is taken. The
+    // drive loop's rearm fix (55c3fb5) is untouched: this only gates ENTRY, not the loop.
+    let engine = match tokio::time::timeout(ADMIT_WAIT_S, st.engine.clone().lock_owned()).await {
+        Ok(g) => g,
+        Err(_) => {
+            drop_embeddings(&embeddings_path);
+            return Err(GenError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                openai::error_body(
+                    503,
+                    "the engine is busy (admission wait timed out); try again shortly",
+                    Some("overloaded_error"),
+                    None,
+                    None,
+                ),
+            ));
+        }
+    };
+    let mut kit = match tokio::time::timeout(ADMIT_WAIT_S, st.kit.clone().lock_owned()).await {
+        Ok(g) => g,
+        Err(_) => {
+            drop_embeddings(&embeddings_path);
+            return Err(GenError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                openai::error_body(
+                    503,
+                    "the engine is busy (admission wait timed out); try again shortly",
+                    Some("overloaded_error"),
+                    None,
+                    None,
+                ),
+            ));
+        }
+    };
     // ctx = engine.max_context (server.py:7777, the READY line; AppState.context keeps the
     // --context stand-in for a stub that names none). ctx <= 0 is EngineStarting (server.py:
     // 7778-7784): a 529, and the GEN line must not go out against an unknown context.
@@ -656,6 +692,855 @@ pub async fn run_gen(
     Ok(rx)
 }
 
+/// `ADMIT_WAIT_S` (no oracle constant; this port's item-3 safety net): the longest a
+/// batched request waits for the engine lock at admission or for the control lines
+/// (`self.ctl`, server.py:1594) before answering 503. The oracle has no timeout on
+/// `ctl.acquire()`; a wedged holder would park every later request forever.
+pub const ADMIT_WAIT_S: std::time::Duration = std::time::Duration::from_secs(120);
+/// `_control`'s `lines.get(timeout=0.5)` (server.py:2548): the tick that re-checks the
+/// client and makes the one `BYIELD` reservation.
+const CONTROL_TICK_S: std::time::Duration = std::time::Duration::from_millis(500);
+/// `_read_slot_line`'s `slot_q[slot].get(timeout=10)` (server.py:2481-2490).
+const SLOT_READ_S: std::time::Duration = std::time::Duration::from_secs(10);
+/// `_control`'s heartbeat yield every 10 s (:2560-2562, the SSE keep-alive).
+const HEARTBEAT_S: f64 = 10.0;
+
+/// `conn.gone()` (the oracle's client-disconnect check): the SSE body's receiver was
+/// dropped, so the drive must cancel.
+fn client_gone(tx: &tokio::sync::mpsc::Sender<GenMsg>) -> bool {
+    tx.is_closed()
+}
+
+/// `_take_control()` (server.py:2693-2711): `self.ctl.acquire()` with the port's bounded
+/// wait; `waiting`/`wait_lens` carry the queued prompt lengths `shorter_waiting` reads.
+async fn batch_take_control(
+    st: &Arc<AppState>,
+    ids_len: i64,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, GenError> {
+    {
+    let mut b = st.batch.lock().await;
+    b.waiting += 1;
+    b.wait_lens.push(ids_len);
+}
+    let guard = match tokio::time::timeout(ADMIT_WAIT_S, st.ctl.clone().lock_owned()).await
+    {
+        Ok(g) => g,
+        Err(_) => {
+            let mut b = st.batch.lock().await;
+            b.waiting -= 1;
+            if let Some(pos) = b.wait_lens.iter().position(|l| *l == ids_len) {
+                b.wait_lens.remove(pos);
+            }
+            return Err(GenError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                openai::error_body(
+                    503,
+                    "the engine is busy (control-line wait timed out); try again shortly",
+                    Some("overloaded_error"),
+                    None,
+                    None,
+                ),
+            ));
+        }
+    };
+    {
+        let mut b = st.batch.lock().await;
+        b.waiting -= 1;
+        if let Some(pos) = b.wait_lens.iter().position(|l| *l == ids_len) {
+            b.wait_lens.remove(pos);
+        }
+    }
+    Ok(guard)
+}
+
+/// `_control(..., until="DONE"/"BADM")` + `_drain_control` (server.py:2506-2604): read the
+/// control queue with the 0.5 s tick (`Empty`: the cancel check, the one `BYIELD`
+/// reservation, the 10 s heartbeat), the 300 s drain bound as an `Empty`, and EOF as the
+/// oracle's `EngineDied("the engine exited")`. `YIELDED` sets `yielded` (:2532-2534);
+/// `held`/`rearm` pair `T` lines with the `LP ` lines after them exactly as 55c3fb5's solo
+/// drive does (the re-injected token never re-arms `held`).
+#[allow(clippy::too_many_arguments)]
+async fn batch_control(
+    st: &AppState,
+    tx: &tokio::sync::mpsc::Sender<GenMsg>,
+    ids: &[u32],
+    _max_new: i64,
+    want_lp: bool,
+    out: &mut Vec<u32>,
+    cancel: &mut bool,
+    yielded: &mut bool,
+    byield_sent: &mut Option<(usize, usize)>,
+    reserved: &mut Option<usize>,
+    yielded_legs: &mut Vec<EngineInfo>,
+    last: &mut Option<EngineInfo>,
+    key: Option<&batch::SlotKey>,
+) -> Result<ControlOutcome, String> {
+    let mut held: Option<u32> = None;
+    let mut rearm = true;
+    let mut waited = 0.0_f64;
+    loop {
+        let line = {
+            let engine = st.engine.lock().await;
+            tokio::time::timeout(CONTROL_TICK_S, engine.next_line()).await
+        };
+        let ev = match line {
+            Ok(Some(line)) => engine::parse_line(&line),
+            Ok(None) => return Err("the engine exited".into()), // `EngineDied` (:1672-1679)
+            Err(_) => {
+                // `Empty`: the 300 s `_drain_control` bound (:2585-2590).
+                if matches!(last, Some(_)) && waited >= 300.0 {
+                    return Err("the engine did not answer STOP within 300 seconds".into());
+                }
+                waited += CONTROL_TICK_S.as_secs_f64();
+                if client_gone(tx) {
+                    *cancel = true; // `conn.gone()` (:2548)
+                }
+                // `if not yielded and not byield_sent and (len(yielded_legs) >= YIELDS_MAX or
+                // shorter_waiting(len(ids)))` (:2549-2556): claim a slot early, reserve.
+                if !*yielded
+                    && byield_sent.is_none()
+                    && (yielded_legs.len() as i64 >= batch::YIELDS_MAX
+                        || st.batch.lock().await.shorter_waiting(ids.len() as i64))
+                {
+                    let picked = {
+                        let mut b = st.batch.lock().await;
+                        b.reap_orphan_slots(crate::openai::now_unix() as f64);
+                        b.pick_slot(ids, key)
+                    };
+                    if let Some(slot) = picked {
+                        st.batch.lock().await.slot_claims.insert(slot);
+                        *reserved = Some(slot);
+                        *byield_sent = Some((slot, yielded_legs.len() + 1));
+                        let _ = tx.send(GenMsg::Progress).await; // the yield heartbeat
+                        let _ = st.engine.lock().await.byield().await;
+                        continue;
+                    }
+                }
+                if waited >= HEARTBEAT_S {
+                    waited = 0.0;
+                    let _ = tx.send(GenMsg::Progress).await; // `yield None` (:2560-2562)
+                }
+                continue;
+            }
+        };
+        match ev {
+            None => {} // a blank or unknown line: the drive's loop `continue`s past it
+            Some(EngEvent::Token(t)) => {
+                if want_lp && rearm {
+                    held = Some(t); // the `T` line waits for the line after it (:1669-1671)
+                    continue;
+                }
+                out.push(t);
+                let _ = tx.send(GenMsg::Progress).await;
+            }
+            Some(EngEvent::Lp(line)) => {
+                if let Some(h) = held.take() {
+                    // the released token goes to the output ahead of the LP pairing
+                    // (55c3fb5's `rearm` rule: the re-injected line never re-arms `held`).
+                    out.push(h);
+                    rearm = true;
+                    let _ = tx.send(GenMsg::Progress).await;
+                } else {
+                    let _ = line; // no `T` preceded it: `(last_t, LP)` pairs stay ordered
+                }
+            }
+            Some(EngEvent::Progress { read, total, .. }) => {
+                st.live_read.store(read, Ordering::Relaxed);
+                st.live_total.store(total, Ordering::Relaxed); // `svc.status` (:6001-6010)
+                let _ = tx.send(GenMsg::Progress).await;
+            }
+            Some(EngEvent::Reused(_)) => {}
+            Some(EngEvent::Yielded { .. }) => {
+                *yielded = true; // `line.split()[1]` (:2532-2534)
+                if let Some(info) = last.as_ref() {
+                    yielded_legs.push((*info).clone()); // `yielded_legs.append(dict(self.last))`
+                }
+            }
+            Some(EngEvent::BadM { flag }) => {
+                if matches!(last, Some(_)) {
+                    continue; // `_drain_control(until="BADM")` reads on (:2585-2604)
+                }
+                return Ok(ControlOutcome::Badm(flag));
+            }
+            Some(EngEvent::Done(info)) => {
+                if matches!(last, Some(_)) {
+                    continue; // `_drain_control(until="DONE")` reads on
+                }
+                *last = Some(info);
+                return Ok(ControlOutcome::Done);
+            }
+            Some(EngEvent::Error(msg)) => {
+                // `_control` raises EngineDied on an ERR line (:2573-2574); the phase in
+                // the caller decides: a refusal (admit) parks and retries, else a 500.
+                return Err(if msg.is_empty() {
+                    "engine error".to_string()
+                } else {
+                    msg
+                });
+            }
+            Some(EngEvent::Bt { .. }) | Some(EngEvent::Bdone { .. }) => {} // routed to slot_q
+        }
+    }
+}
+
+/// `_drain_control("DONE"/"BADM", born=born)` (server.py:2585-2604): read until the wanted
+/// line or EOF; the 300 s bound is this port's, the oracle's `born` restart check has no
+/// engine-restart path here.
+async fn drain_control_lines(
+    st: &AppState,
+    tx: &tokio::sync::mpsc::Sender<GenMsg>,
+    ids: &[u32],
+    max_new: i64,
+    want_lp: bool,
+    out: &mut Vec<u32>,
+    cancel: &mut bool,
+    yielded: &mut bool,
+    byield_sent: &mut Option<(usize, usize)>,
+    reserved: &mut Option<usize>,
+    yielded_legs: &mut Vec<EngineInfo>,
+    last: &mut Option<EngineInfo>,
+    _until_done: bool,
+    key: Option<&batch::SlotKey>,
+) -> Result<(), String> {
+    match batch_control(
+        st, tx, ids, max_new, want_lp, out, cancel, yielded, byield_sent, reserved, yielded_legs,
+        last, key,
+    )
+    .await
+    {
+        Ok(ControlOutcome::Done) | Ok(ControlOutcome::Badm(_)) => Ok(()),
+        Err(msg) => Err(msg),
+    }
+}
+
+/// `_read_slot_line` (server.py:2481-2490): `slot_q[slot].get(timeout=10)`; the pump
+/// already routed the `BT`/`BDONE` lines to this slot's queue (src/engine.rs).
+enum SlotLine {
+    Event(EngEvent),
+    Empty,
+    Eof,
+}
+
+async fn read_slot_line(st: &AppState, slot: usize) -> SlotLine {
+    // The engine lock must NOT be held across the 10 s wait: the drive's own `BSTOP`/BGEN
+    // sends need it (the oracle reads `slot_q[slot]` with no lock at all).
+    let rx = st.slot_rx.get(slot).cloned();
+    match tokio::time::timeout(SLOT_READ_S, async {
+        match rx {
+            Some(rx) => rx.lock().await.recv().await.flatten(),
+            None => None,
+        }
+    })
+    .await
+    {
+        Ok(Some(line)) => SlotLine::Event(
+            engine::parse_line(&line).unwrap_or_else(|| EngEvent::Progress {
+                read: 0,
+                total: 0,
+                ms: 0.0,
+                tok_s: 0.0,
+            }),
+        ),
+        Ok(None) => SlotLine::Eof, // the pump's EOF sentinel (:1672-1679)
+        Err(_) => SlotLine::Empty,
+    }
+}
+
+/// `carry_leg` (server.py:10109-10118): keep the leg's decode time, tokens and prompt
+/// figures to add to the final DONE's; the oracle's None-poisoning has no state here
+/// because this port's `EngineInfo` fields are never null.
+fn batch_carry_leg(
+    carry: Option<(f64, i64, f64, Option<i64>)>,
+    leg: &EngineInfo,
+) -> (f64, i64, f64, Option<i64>) {
+    let (d, g, pms, pr) = carry.unwrap_or((0.0, 0, 0.0, None));
+    (
+        d + leg.decode_ms,
+        g + leg.generated,
+        pms.max(leg.prompt_ms),
+        pr.or(leg.prompt_read),
+    )
+}
+
+/// `add_carry` + `prefill_leg_stats` (server.py:10120-10214): the request's totals over
+/// the legs - the earlier legs' decode time and tokens plus the final one's, the prompt
+/// figures of the leg that read the prompt, and (after a yield ended the request) the
+/// summed `prompt_ms` with `prompt_read = min(fresh, sum)`.
+fn finish_batch_figures(
+    info: &mut EngineInfo,
+    carry: Option<(f64, i64, f64, Option<i64>)>,
+    yielded_legs: &[EngineInfo],
+    ended_on_yield: bool,
+) {
+    if let Some((d, g, pms, pr)) = carry {
+        info.decode_ms += d;
+        info.generated += g;
+        info.prompt_ms = info.prompt_ms.max(pms);
+        if info.prompt_read.is_none() {
+            info.prompt_read = pr;
+        }
+    }
+    let earlier: &[EngineInfo] = if ended_on_yield && !yielded_legs.is_empty() {
+        &yielded_legs[..yielded_legs.len() - 1]
+    } else {
+        &yielded_legs[..]
+    };
+    if earlier.is_empty() {
+        return;
+    }
+    // `request_stats`: `reused` is the first leg's (upstream #5318).
+    info.reused = earlier[0].reused;
+    info.prompt_ms = earlier.iter().map(|l| l.prompt_ms).sum::<f64>() + info.prompt_ms;
+    let reads: Option<i64> = earlier.iter().try_fold(0_i64, |acc, l| {
+        l.prompt_read.map(|r| acc + r)
+    });
+    if let (Some(sum), Some(reused)) = (reads, info.prompt_read) {
+        let fresh = (info.prompt_tokens - reused).max(0);
+        info.prompt_read = Some(fresh.min(sum));
+    } else if let Some(sum) = reads {
+        let fresh = info.prompt_tokens; // `reused` absent: fresh = the whole prompt
+        info.prompt_read = Some(fresh.min(sum));
+    }
+}
+
+/// The `finally` block (server.py:3153-3266), in the oracle's order: release the control
+/// lines, STOP-and-drain a solo/admit phase, update `slot_live`/`slot_used`, drop the
+/// reserved claim, and hand the slot back (`slot_held = prompt + out[:-1]` after a real
+/// `BDONE`, `_release_slot_when_done`' `BSTOP` otherwise). The oracle's `self.gen != born`
+/// and `alive()` restart branches have no engine-restart path in this port.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_batch(
+    st: &AppState,
+    tx: &tokio::sync::mpsc::Sender<GenMsg>,
+    ids: &[u32],
+    max_new: i64,
+    want_lp: bool,
+    phase: Option<Phase>,
+    slot: Option<usize>,
+    mut ctl_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    out: &mut Vec<u32>,
+    cancel: &mut bool,
+    yielded: &mut bool,
+    byield_sent: &mut Option<(usize, usize)>,
+    reserved: &mut Option<usize>,
+    yielded_legs: &mut Vec<EngineInfo>,
+    last: &mut Option<EngineInfo>,
+    stop_sent: &mut bool,
+    key: Option<&batch::SlotKey>,
+) {
+    // `if phase in ("solo","admit") and (self.gen != born or not self.alive()): phase = None`
+    // (:3157-3160, #1012) and `if phase in ("solo","admit") and self._ctl_erred:
+    // phase = None` (:3161-3164, #1059): an ERR ended the engine, so no DONE is coming.
+    let phase = match phase {
+        Some(Phase::Solo) | Some(Phase::Admit) if last.is_none() => None,
+        other => other,
+    };
+    if matches!(phase, Some(Phase::Solo) | Some(Phase::Admit)) {
+        // `_send("STOP")` + `_drain_control("DONE"/"BADM", born)` (:3168-3175).
+        if !*stop_sent {
+            *stop_sent = true;
+            let _ = st.engine.lock().await.cancel().await;
+        }
+        let until_done = matches!(phase, Some(Phase::Solo));
+        let _ = drain_control_lines(
+            st, tx, ids, max_new, want_lp, out, cancel, yielded, byield_sent, reserved,
+            yielded_legs, last, until_done, key,
+        )
+        .await;
+    }
+    // `if holding: self.ctl.release()` (:3176-3177) - the guard drops at the end of this
+    // function; tokio's Mutex hands the lock to the next waiter.
+    let _ = ctl_guard.take();
+    if let Some(s) = slot {
+        {
+            let mut b = st.batch.lock().await;
+            // `same_engine -> slot_live[slot] = None` (:3204-3206); `slot_used[slot] =
+            // time.time()` (:3207).
+            b.slot_live[s] = None;
+            b.slot_used[s] = crate::openai::now_unix() as f64;
+        }
+        if matches!(phase, Some(Phase::Slot)) && !out.is_empty() {
+            // `stream = prompt + out[gen0:]; slot_held[slot] = stream[:-1]` (:3215-3220):
+            // the next BGEN on this slot continues from the held prefix.
+            let mut b = st.batch.lock().await;
+            let mut held = b.slot_held[s].clone();
+            held.extend(out.iter().copied());
+            held.pop();
+            b.slot_held[s] = held;
+        } else if matches!(phase, Some(Phase::Slot)) {
+            // `_release_slot_when_done(slot, stream, born)` (:2496-2504): BSTOP, then the
+            // engine's own BDONE frees the slot (the `slot_q` read lives in the drive).
+            let _ = st.engine.lock().await.bstop(s).await;
+        }
+        // `cancelled-while-yielded -> BSTOP + slot_held[slot] = []` (:3229-3234).
+        if *cancel && *yielded {
+            let _ = st.engine.lock().await.bstop(s).await;
+            st.batch.lock().await.slot_held[s] = Vec::new();
+        }
+        // `same_engine and (cancel or not out) and not slot_held[slot] ->
+        // slot_lease.restore_on_abort()` (:3235-3240): the port has no card_lease layer, so
+        // there is no prev_key/prev_prompt to restore - only the busy flag falls back.
+        if (*cancel || out.is_empty()) && st.batch.lock().await.slot_held[s].is_empty() {
+            let mut b = st.batch.lock().await;
+            b.slot_busy[s] = false;
+            b.slot_claims.remove(&s);
+        } else {
+            let mut b = st.batch.lock().await;
+            b.slot_busy[s] = false;
+            b.slot_claims.remove(&s);
+        }
+    }
+    if let Some(s) = reserved.take() {
+        // `reserved_lease.restore_on_abort()` + `slot_busy[reserved] = False` (:3190-3200):
+        // the early BYIELD claim never sent its BGEN, so free the claim.
+        let mut b = st.batch.lock().await;
+        b.slot_busy[s] = false;
+        b.slot_claims.remove(&s);
+    }
+}
+
+/// `generate()`' dispatch (server.py:3408-3412): `if getattr(self, "batch", 0):
+/// yield from self.generate_batched(...)`. The solo path stops its `GEN` with `STOP` as
+/// soon as another request starts waiting (`stop_when=others()`), then continues in a
+/// batch slot (`BGEN`); arrivals take slots directly (`BGEN`/`BT`/`BDONE`), with the
+/// engine's `ERR` refusal parking the slot for a retry (<= `BGEN_REFUSALS_MAX`).
+pub async fn run_batched(
+    st: Arc<AppState>,
+    req: &Value,
+    tools: Option<&Value>,
+    ids: &[u32],
+    keys: &str,
+    max_new: Option<i64>,
+    embeddings: Option<&Path>,
+    key: Option<&batch::SlotKey>,
+) -> Result<tokio::sync::mpsc::Receiver<GenMsg>, GenError> {
+    let drop_embeddings = |e: &Option<PathBuf>| {
+        if let Some(p) = e {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    // Admission (item 3): the engine lock is only held for one line at a time inside the
+    // drive, so this bounded wait covers a solo drive still holding it end-to-end.
+    let ctx = match tokio::time::timeout(ADMIT_WAIT_S, st.engine.clone().lock_owned()).await {
+        Ok(g) => {
+            let ctx = if g.max_context > 0 { g.max_context } else { st.context };
+            drop(g);
+            ctx
+        }
+        Err(_) => {
+            drop_embeddings(&embeddings.map(Path::to_path_buf));
+            return Err(GenError::Http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                openai::error_body(
+                    503,
+                    "the engine is busy (admission wait timed out); try again shortly",
+                    Some("overloaded_error"),
+                    None,
+                    None,
+                ),
+            ));
+        }
+    };
+    if ctx <= 0 {
+        drop_embeddings(&embeddings.map(Path::to_path_buf));
+        return Err(GenError::Http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            openai::error_body(
+                529,
+                "the engine is starting (a minute or two); try again shortly",
+                Some("overloaded_error"),
+                None,
+                None,
+            ),
+        ));
+    }
+    let max_new = match clamp_max_new(ctx, ids.len() as i64, max_new, st.fit_max_tokens) {
+        Ok(v) => v,
+        Err(o) => {
+            drop_embeddings(&embeddings.map(Path::to_path_buf));
+            return Err(GenError::Overflow(o));
+        }
+    };
+    let want_lp = engine::top_logprobs(req).is_some();
+    let tmpl_thinking = st
+        .kit
+        .lock()
+        .await
+        .handle(&json!({"op": "template_info"}))
+        .get("template")
+        .and_then(|t| t.get("thinking"))
+        .and_then(|t| t.get("levels"))
+        .map(|l| l.as_array().map_or(false, |a| !a.is_empty()))
+        .unwrap_or(true);
+    let enable_thinking = req
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .map(|v| !v.is_null() && v != &Value::Bool(false))
+        .unwrap_or(true);
+    let sid = st
+        .kit
+        .lock()
+        .await
+        .handle(&json!({
+            "op": "parse_open",
+            "thinking": tmpl_thinking && enable_thinking,
+            "tools": openai::with_history_tools(tools.unwrap_or(&Value::Null), req),
+            "stream_tools": true,
+            "recover": st.tool_call_recovery,
+            "declared_only": true,
+            "deferred": st.undeclared_tool_calls == "call",
+        }))
+        .get("id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let info_map = st.engine.lock().await.info.clone();
+    let kit_guard = st.kit.clone().lock_owned().await;
+    let ban = tool_ban_ids(req, &info_map, &kit_guard).await;
+    drop(kit_guard);
+    let keys = merge_tool_ban_keys(req.get("logit_bias"), &ban, keys);
+    let embeddings_path = embeddings.map(Path::to_path_buf);
+    let ids = ids.to_vec();
+    // `SlotKey` is owned data (`Chat { cache, first_user, ids }`/`Str`): clone it into the
+    // task so the `'static` spawn can borrow it.
+    let key = key.cloned();
+    let (tx, rx) = tokio::sync::mpsc::channel::<GenMsg>(64);
+    tokio::spawn(async move {
+        st.busy.store(true, Ordering::Relaxed);
+        let slot_cache = st
+            .engine
+            .lock()
+            .await
+            .info
+            .get("slot_cache")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            != 0;
+        let mut phase: Option<Phase> = None;
+        let mut slot: Option<usize> = None;
+        let mut ctl_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+        let mut out: Vec<u32> = Vec::new();
+        let mut cancel = false;
+        let mut yielded = false;
+        let mut byield_sent: Option<(usize, usize)> = None;
+        let mut reserved: Option<usize> = None;
+        let mut yielded_legs: Vec<EngineInfo> = Vec::new();
+        let mut last: Option<EngineInfo> = None;
+        let mut stop_sent = false;
+        let mut going_solo = false;
+        let mut solo_again = 0_i64;
+        let mut attempts = 0_i64;
+        let mut reused0: Option<i64> = None;
+        let mut carry: Option<(f64, i64, f64, Option<i64>)> = None;
+        let result: Result<(), String> = async {
+            loop {
+                // `alone = not any(self.slot_busy) and self.waiting == 0` (:2813-2815);
+                // `solo = alone and max_new > 1` (the `left` of the first leg).
+                let alone = {
+                    let b = st.batch.lock().await;
+                    !b.slot_busy.iter().any(|busy| *busy) && b.waiting == 0
+                };
+                if alone && max_new > 1 {
+                    phase = Some(Phase::Solo);
+                    out.clear();
+                    stop_sent = false;
+                    // `self._send("GEN %d%s %s" % (left, keys + pen_from(len(ids)), wire))`
+                    // (:2827): `Engine::generate`' `pen_from=` tail is already the port's.
+                    if let Err(e) = st
+                        .engine
+                        .lock()
+                        .await
+                        .generate(Some(max_new), &keys, &ids, embeddings_path.as_deref())
+                        .await
+                    {
+                        return Err(format!("the engine pipe is gone ({e})"));
+                    }
+                    // `_control(stop_when=others(), on_quiet=give_way)` (:2836-2905): the
+                    // `T` lines stream; `STOP` goes as soon as `waiting > 0`, and the
+                    // engine's own `DONE` ends the leg.
+                    match batch_control(
+                        &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
+                        &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                        key.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(ControlOutcome::Done) => {}
+                        Ok(ControlOutcome::Badm(_)) => unreachable!("solo reads until DONE"),
+                        Err(msg) => return Err(msg),
+                    }
+                    // `_done_finish(self.last["finish"])` (:2907-2913): the engine's word.
+                    if reused0.is_none() {
+                        reused0 = last.as_ref().and_then(|i| i.reused); // :2909-2910
+                    }
+                    let finish = last.as_ref().map(|i| i.finish.as_str()).unwrap_or("");
+                    if cancel || max_new <= 0 || finish == "length" {
+                        break;
+                    }
+                    if out
+                        .last()
+                        .map(|t| st.stop_ids.contains(t))
+                        .unwrap_or(false)
+                    {
+                        break; // the closer's id: the reply is finished (:2925-2933)
+                    }
+                    // #1869: carry the leg's figures into the slot phase.
+                    if let Some(info) = last.as_ref() {
+                        carry = Some(batch_carry_leg(carry, info));
+                    }
+                    going_solo = false;
+                    continue; // the slot path below admits the continuation
+                }
+                if ctl_guard.is_none() {
+                    ctl_guard = Some(
+                        batch_take_control(&st, ids.len() as i64)
+                            .await
+                            .map_err(|e| match e {
+                                GenError::Http(_, body) => body
+                                    .get("error")
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("the engine is busy")
+                                    .to_string(),
+                                _ => "the engine is busy".to_string(),
+                            })?,
+                    );
+                }
+                // The admit loop (:2954-3027): `pick_slot`, the `BGEN` line, and the
+                // engine's `ERR` refusal -> `park_slot` + retry.
+                let s = loop {
+                    if attempts >= batch::BGEN_REFUSALS_MAX {
+                        return Err(format!(
+                            "the engine refused every BGEN attempt for this request ({attempts} refusals)"
+                        ));
+                    }
+                    let picked = {
+                        let mut b = st.batch.lock().await;
+                        b.reap_orphan_slots(crate::openai::now_unix() as f64);
+                        b.pick_slot(&ids, key.as_ref())
+                    };
+                    match picked {
+                        Some(s) => break s,
+                        None => {
+                            // no free slot: release the control lines and re-queue
+                            // (:2963-2966), then `_take_control()` again.
+                            drop(ctl_guard.take());
+                            continue;
+                        }
+                    }
+                };
+                phase = Some(Phase::Admit);
+                slot = Some(s);
+                {
+                    let mut b = st.batch.lock().await;
+                    b.slot_busy[s] = true;
+                    b.slot_claims.insert(s);
+                }
+                stop_sent = false;
+                // `_bgen_head(slot, left, keys, pen_from=0, embeddings) + " " + wire`
+                // (:2985-2991): the prompt is the held prefix `slot_held[slot]` + ids.
+                let held_prompt = st.batch.lock().await.slot_held[s].clone();
+                let prompt: Vec<u32> = held_prompt.iter().chain(ids.iter()).copied().collect();
+                let head = BatchState::bgen_head(
+                    s,
+                    max_new,
+                    &keys,
+                    "",
+                    embeddings_path.as_deref(),
+                );
+                let wire = prompt
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if let Err(e) = st.engine.lock().await.generate_batched(&head, &wire).await {
+                    return Err(format!("the engine pipe is gone ({e})"));
+                }
+                // `self.slot_held[slot] = []` (:2993): the fresh session holds no prefix.
+                st.batch.lock().await.slot_held[s] = Vec::new();
+                match batch_control(
+                    &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
+                    &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                    key.as_ref(),
+                )
+                .await
+                {
+                    Ok(ControlOutcome::Badm(flag)) => {
+                        // `BADM <slot> <flag>` (:3005-3008): flag 1 admits the session.
+                        if flag {
+                            phase = Some(Phase::Slot);
+                        }
+                        break;
+                    }
+                    Ok(ControlOutcome::Done) => {
+                        // `admission_pending` bookkeeping (:3181-3187): the partial DONE
+                        // never arrives on this path.
+                        break;
+                    }
+                    Err(_) => {
+                        // `_ctl_erred` + the BGEN refusal (:3009-3024): park and retry.
+                        {
+                            let mut b = st.batch.lock().await;
+                            b.slot_busy[s] = false;
+                            b.slot_claims.remove(&s);
+                            b.park_slot(s, crate::openai::now_unix() as f64);
+                        }
+                        slot = None;
+                        attempts += 1;
+                        continue;
+                    }
+                }
+            }
+            // The slot phase (:3029-3148): `BT <slot> <id>` appends, `BDONE` ends it.
+            let s = match slot {
+                Some(s) => s,
+                None => return Err("no batch slot was admitted".into()),
+            };
+            if phase.is_none() {
+                phase = Some(Phase::Slot);
+            }
+            loop {
+                match read_slot_line(&st, s).await {
+                    SlotLine::Empty => {
+                        let _ = tx.send(GenMsg::Progress).await; // the 10 s heartbeat
+                        continue;
+                    }
+                    SlotLine::Eof => return Err("the engine exited".into()),
+                    SlotLine::Event(EngEvent::Bt { id, .. }) => {
+                        out.push(id); // `out.append(int(f[2]))` (:3045-3049)
+                        let _ = tx.send(GenMsg::Progress).await;
+                        if cancel && !stop_sent {
+                            stop_sent = true;
+                            let _ = st.engine.lock().await.bstop(s).await; // :3050-3053
+                        }
+                        let left = max_new - out.len() as i64;
+                        if st.batch.lock().await.may_go_solo(
+                            left,
+                            solo_again,
+                            embeddings_path.is_some(),
+                            slot_cache,
+                        ) {
+                            going_solo = true;
+                            let _ = st.engine.lock().await.bstop(s).await; // :3061-3064
+                        }
+                    }
+                    SlotLine::Event(EngEvent::Bdone {
+                        generated,
+                        finish,
+                        decode_ms,
+                        ..
+                    }) => {
+                        // `_apply_bdone` (:2451-2458, :3070): the slot's own figures
+                        // replace the admission's partial DONE.
+                        if let Some(info) = last.as_mut() {
+                            info.finish = finish;
+                            info.decode_ms += decode_ms.unwrap_or(0.0);
+                            if let Some(g) = generated {
+                                info.generated = g;
+                            }
+                        }
+                        st.batch.lock().await.slot_live[s] = None; // :3075
+                        let finish_now =
+                            last.as_ref().map(|i| i.finish.as_str()).unwrap_or("");
+                        if finish_now == "cancel" {
+                            // `_may_go_solo` promoted the request: go back to the solo
+                            // path with the carried prefix (:3129-3148).
+                            if going_solo
+                                && !cancel
+                                && (out.len() as i64) < max_new
+                                && out.last().map(|t| !st.stop_ids.contains(t)).unwrap_or(true)
+                            {
+                                if reused0.is_none() {
+                                    reused0 = last.as_ref().and_then(|i| i.reused);
+                                }
+                                solo_again += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        break; // `stop`/`length`: the reply ended on its own
+                    }
+                    SlotLine::Event(EngEvent::Error(msg)) => {
+                        return Err(if msg.is_empty() {
+                            "engine error".to_string()
+                        } else {
+                            msg
+                        });
+                    }
+                    SlotLine::Event(_) => {} // the pump routes other lines to control
+                }
+            }
+            Ok(())
+        }
+        .await;
+        finalize_batch(
+            &st, &tx, &ids, max_new, want_lp, phase, slot, ctl_guard, &mut out, &mut cancel,
+            &mut yielded, &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+            &mut stop_sent, key.as_ref(),
+        )
+        .await;
+        if let Err(msg) = result {
+            st.busy.store(false, Ordering::Relaxed);
+            let _ = tx.send(GenMsg::Error(msg)).await;
+            drop_embeddings(&embeddings_path);
+            return;
+        }
+        // #1869 figures over the last DONE/BDONE: the legs' carry totals, then the yield
+        // legs' `prefill_leg_stats`; `reused0` is the first read's reused (:3188-3189).
+        let mut info = last.expect("the drive ended with a DONE or BDONE");
+        let ended_on_yield = yielded && !yielded_legs.is_empty();
+        finish_batch_figures(&mut info, carry, &yielded_legs, ended_on_yield);
+        if let Some(r) = reused0 {
+            info.reused = Some(r);
+        }
+        // `Service.history.append(row)` for the request's combined figures (the oracle's
+        // last DONE/BDONE over the legs).
+        metrics::record(json!({
+            "time": crate::openai::now_unix() as f64,
+            "finish": info.finish.clone(),
+            "prompt_tokens": info.prompt_tokens,
+            "reused": info.reused.unwrap_or(0),
+            "output_tokens": info.generated,
+            "prompt_total": info.prompt_tokens,
+            "prompt_read": info.prompt_read.unwrap_or(0),
+            "engine_generated": info.generated,
+            "prompt_ms": info.prompt_ms,
+            "decode_ms": info.decode_ms,
+        }));
+        st.last_prompt.store(info.prompt_tokens, Ordering::Relaxed);
+        let events = match st.kit.lock().await.handle(&json!({"op": "parse_finish", "id": sid})) {
+            Value::Array(a) => json!(a),
+            _ => json!([]),
+        };
+        st.busy.store(false, Ordering::Relaxed);
+        drop_embeddings(&embeddings_path);
+        let _ = tx
+            .send(GenMsg::Finish {
+                finish: info.finish.clone(),
+                events,
+                prompt_tokens: info.prompt_tokens,
+                generated: info.generated,
+                rejected: Vec::new(),
+                lp: Vec::new(), // LP lines pair on the control queue only for the solo drive
+            })
+            .await;
+    });
+    Ok(rx)
+}
+
+/// `generate_batched`' phase marker (server.py:2746 `phase = None/"solo"/"admit"/"slot"`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Solo,
+    Admit,
+    Slot,
+}
+
+/// `_control`' return marker: the `DONE` line's figures or the `BADM <slot> <flag>` flag.
+enum ControlOutcome {
+    Done,
+    Badm(bool),
+}
+
 /// Per-stream tool-call bookkeeping for the OpenAI chat deltas
 /// (`openai_chunks` server.py:10494-10545): `calls` is the next chunk index,
 /// `streamed` maps a call id to the index its `tool_start` opened, and `finished`
@@ -881,7 +1766,13 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        });
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
         let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
         let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), Some(&combined))
             .await
@@ -941,7 +1832,13 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        });
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
         let req = json!({
             "model": "fake",
             "messages": [{"role": "user", "content": "hi"}],
@@ -987,6 +1884,84 @@ mod tests {
         // Both released tokens fed the parse session (`FakeTokenizer` ids are
         // bytes): the wedged drive emitted no content at all.
         assert_eq!(got.2, "ha");
+    }
+
+    /// The live engine's serial logprobs loop (`generate.cpp:18000` forces
+    /// `pl_serial` for `logprobs` requests) emits `T`/`LP` pairs back-to-back, then
+    /// `DONE` — no non-LP line sits between the last `T` and `DONE`. The drive must
+    /// release each `held` token through the `LP` arm (`:1657-1661`) and drain to
+    /// `DONE`, not wedge waiting for a non-LP release line that never comes.
+    #[tokio::test]
+    async fn logprobs_drive_releases_consecutive_pairs() {
+        let state = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn("/tmp/fake_lp_consec.sh", &[], None, &[])
+                    .await
+                    .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
+        let req = json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true,
+            "top_logprobs": 3,
+        });
+        let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), None)
+            .await
+            .expect("run_gen");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut finish: Option<String> = None;
+            let mut lp: Vec<(Option<u32>, String)> = Vec::new();
+            while let Some(msg) = rx.recv().await {
+                if let GenMsg::Finish { finish: f, lp: l, .. } = msg {
+                    finish = Some(f);
+                    lp = l;
+                }
+            }
+            (finish, lp)
+        })
+        .await
+        .expect("the drive must reach DONE, not wedge on consecutive T/LP pairs");
+        assert_eq!(got.0.as_deref(), Some("length"));
+        // Each `T` id pairs with the `LP` line right after it (:1657-1658).
+        assert_eq!(
+            got.1,
+            vec![
+                (Some(248069), "LP -1.797838 248069:-1.797838".to_string()),
+                (Some(271), "LP -0.000000 271:-0.000000".to_string()),
+                (Some(248058), "LP -0.476553 248058:-0.476553".to_string()),
+                (Some(198), "LP -0.000001 198:-0.000001".to_string()),
+            ]
+        );
     }
 
     /// The `stop_hit` regression (the compiler's "value assigned to `stop_hit` is
@@ -1054,7 +2029,13 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        });
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
         let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
         let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), None)
             .await
@@ -1151,7 +2132,13 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        });
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
         // `enable_thinking: false`: with the template's thinking levels on, the
         // parser holds the `<tool_call>` opener inside the thinking span and
         // emits the whole document as `reasoning` text (:252-256), so the call
@@ -1502,7 +2489,13 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
-        });
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+});
         let mut rx = run_gen(
             &state,
             &json!({"max_tokens": 64, "chat_template_kwargs": {"enable_thinking": false}}),

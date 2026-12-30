@@ -36,11 +36,28 @@ usage: xestrata-serve-rs [-h] [--config FILE] [options] -- [engine args...]
   --template PATH     the chat template file (default: the tokenizer dir's chat_template.jinja)
   --tokenizer DIR     the tokenizer directory (config: tokenizer; default pack/full/tokenizer)
   --fake              the text kit's fake tokenizer (no vocabulary files read)
+  --slot-save-path DIR  directory for POST /slots/0?action=save|restore (config:
+                      slot_save_path; a relative path joins the config's \"cwd\")
   --textkit           answer textkit ops (ready/encode/decode/render/head_ids/phase_ids/
                       template_info/parse_open/parse_tokens/parse_finish) as line-delimited
                       JSON on stdin/stdout (for test harnesses); no engine, no HTTP
 
   -- [args...]        engine arguments appended after the config's 'args'";
+
+/// `os.path.abspath` (the normpath part): drop `.` segments, apply `..` lexically.
+fn abspath(p: &std::path::Path) -> std::path::PathBuf {
+    let mut out: Vec<std::path::Component<'_>> = Vec::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out.iter().collect()
+}
 
 fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
     match args.iter().position(|a| a == flag) {
@@ -340,6 +357,35 @@ async fn main() -> std::io::Result<()> {
         }
     };
     let engine = Engine::spawn(&exe, &engine_args, cfg_str("cwd").as_deref(), &env).await?;
+    // `slot_save_dir` (server.py:6283-6295): a non-empty string with no control character,
+    // `abspath(join(cwd, value))` when relative, `os.makedirs(mode=0o700, exist_ok=True)`,
+    // and the result must be a directory; anything else leaves the route at 501.
+    let slot_save_path = cfg_str("slot_save_path").and_then(|v| {
+        if v.is_empty() || v.chars().any(|c| (c as u32) < 32) {
+            return None;
+        }
+        let joined = if std::path::Path::new(&v).is_absolute() {
+            std::path::PathBuf::from(v)
+        } else {
+            match cfg_str("cwd") {
+                Some(d) => std::path::Path::new(&d).join(v),
+                None => std::path::PathBuf::from(v),
+            }
+        };
+        let path = abspath(&joined);
+        use std::os::unix::fs::DirBuilderExt;
+        if std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&path)
+            .is_ok()
+            && path.is_dir()
+        {
+            Some(path.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    });
     let version = engine.version.clone();
     let info = engine.info.clone();
     // ctx = engine.max_context (server.py:7777): the READY line's number plans every request;
@@ -370,6 +416,10 @@ async fn main() -> std::io::Result<()> {
     });
 
     let stop_ids = kit.stop_ids();
+    // `_pump`'s `slot_q` mirror (server.py:1634) and the `INFO batch_slots` state: read
+    // from `engine` before it moves into its lock.
+    let batch = xestrata_serve_rs::batch::BatchState::from_info(&engine.info);
+    let slot_rx = engine.slot_rx.clone();
     let state = Arc::new(AppState {
         engine: Arc::new(tokio::sync::Mutex::new(engine)),
         kit: Arc::new(tokio::sync::Mutex::new(kit)),
@@ -395,6 +445,12 @@ async fn main() -> std::io::Result<()> {
         live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         vision: vision.map(|v| Arc::new(tokio::sync::Mutex::new(v))),
         text_only,
+        batch: Arc::new(tokio::sync::Mutex::new(batch)),
+        ctl: Arc::new(tokio::sync::Mutex::new(())),
+        // The same Arc queues the pump task fills, so `read_slot_line` waits on a slot
+        // without taking the engine lock.
+        slot_rx,
+        slot_save_path,
     });
     // `Telemetry()` at service start (server.py:5938) + the 5 s `telemetry_sampler`
     // daemon thread (:13583-13594): the `/api-monitor` hardware rings.

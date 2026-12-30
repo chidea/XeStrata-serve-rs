@@ -8,10 +8,14 @@ use std::path::Path;
 use std::process::Stdio;
 
 use serde_json::{json, Value};
+use std::sync::Arc;
+
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 #[derive(Debug, PartialEq)]
+#[derive(Clone)]
 pub struct EngineInfo {
     pub generated: i64,
     pub prompt_tokens: i64,
@@ -82,10 +86,23 @@ fn is_info_digits(s: &str) -> bool {
     !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit())
 }
 
+/// The one stdout reader (`_pump`, server.py:1626-1679): `BT`/`BDONE` lines are routed to
+/// their slot's own queue (`slot_q[slot]`, :1634-1638) and every other line to the control
+/// queue (:1676), so a batched request reads its slot's `BT` lines while another request
+/// holds the control lines. The task starts after `READY` (:1508) and owns stdout from then
+/// on; EOF sends the `None` sentinel on every queue (:1672-1679).
 pub struct Engine {
-    child: Child,
-    stdin: ChildStdin,
-    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: Arc<std::sync::Mutex<Child>>,
+    stdin: AsyncMutex<ChildStdin>,
+    ctl_tx: mpsc::Sender<Option<String>>,
+    ctl_rx: AsyncMutex<mpsc::Receiver<Option<String>>>,
+    /// `slot_q` (server.py:1634): one queue per `INFO batch_slots` slot; empty on the
+    /// non-batch path, exactly the oracle's `and slot_q:` routing guard.
+    /// `_pump`'s per-slot queues (`slot_q`, server.py:1634-1638): `BT <slot> ...`/`BDONE
+    /// <slot> ...` lines routed by slot number; the `None` sentinel on EOF (:1672-1679).
+    /// `AppState.slot_rx` mirrors this list so a drive can read a slot without taking the
+    /// engine lock (the oracle's `slot_q[slot].get(timeout=10)` holds no lock).
+    pub slot_rx: Vec<Arc<AsyncMutex<mpsc::Receiver<Option<String>>>>>,
     pub version: Option<String>,
     /// `READY <max_context>` (server.py:1456): the context the engine plans requests against; 0 until READY.
     pub max_context: i64,
@@ -125,20 +142,80 @@ impl Engine {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let (ctl_tx, ctl_rx) = mpsc::channel::<Option<String>>(64);
         let mut engine = Engine {
-            child,
-            stdin,
-            lines: BufReader::new(stdout).lines(),
+            child: Arc::new(std::sync::Mutex::new(child)),
+            stdin: AsyncMutex::new(stdin),
+            ctl_tx,
+            ctl_rx: AsyncMutex::new(ctl_rx),
+            slot_rx: Vec::new(),
             version: None,
             max_context: 0,
             info: serde_json::Map::new(),
         };
         // start-up: "servers before 0.1.8 skip unknown lines until READY" (line_process.py).
-        while let Some(line) = engine.lines.next_line().await? {
+        while let Some(line) = lines.next_line().await? {
             if let Some(rest) = line.strip_prefix("READY") {
                 // `READY <max_context> [flags]` (server.py:1456): the number is the context to plan against
                 let head = rest.split_whitespace().next();
                 engine.max_context = head.and_then(|v| v.parse().ok()).unwrap_or(0);
+                // `self.batch = int(self.info.get("batch_slots") or 0)` (server.py:1565): the
+                // start-up INFO lines are read, so `_pump` (:1626-1679) can route BT/BDONE.
+                let batch = engine
+                    .info
+                    .get("batch_slots")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let (slot_txs, slot_rxs): (Vec<_>, Vec<_>) = (0..batch)
+                    .map(|_| mpsc::channel::<Option<String>>(64))
+                    .unzip();
+                engine.slot_rx = slot_rxs
+                    .into_iter()
+                    .map(|rx| Arc::new(AsyncMutex::new(rx)))
+                    .collect();
+                // `_pump` starts after READY (:1508) and owns stdout from then on. The FATAL
+                // prefixes (`FATAL_PREFIXES`, :1151) end the engine (:1640-1646); EOF sends
+                // the `None` sentinel on the control queue and every slot queue (:1672-1679).
+                let child_for_pump = Arc::clone(&engine.child);
+                let ctl_tx = engine.ctl_tx.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.starts_with("ERR verify") {
+                            let _ = child_for_pump.lock().unwrap().start_kill();
+                            break;
+                        }
+                        // `if line.startswith(("BT ", "BDONE ")) and slot_q:` (:1634-1638); an
+                        // unparseable or out-of-range slot falls to the control queue like the
+                        // oracle's int()/index ValueError does.
+                        if !slot_txs.is_empty() {
+                            if let Some(rest) =
+                                line.strip_prefix("BT ").or_else(|| line.strip_prefix("BDONE "))
+                            {
+                                let head = rest.split_whitespace().next().unwrap_or("");
+                                if let Ok(slot) = head.parse::<usize>() {
+                                    if slot < slot_txs.len()
+                                        && slot_txs[slot].send(Some(line.clone())).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if ctl_tx.send(Some(line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    // The `None` EOF sentinel (:1672-1679) MUST be awaited: an un-awaited
+                    // `send()` future is dropped without running, so the queue never sees
+                    // EOF and every drive's `recv()` blocks forever after the last token.
+                    let _ = ctl_tx.send(None).await;
+                    for tx in slot_txs {
+                        let _ = tx.send(None).await;
+                    }
+                });
                 return Ok(engine);
             }
             if let Some(rest) = line.strip_prefix("INFO ") {
@@ -175,37 +252,30 @@ impl Engine {
     /// the rest of the window (`GEN -1`). `embeddings` (server.py:3427) swaps the id list for
     /// the combined `.sve` file a vision request wrote (`GENI <max_new><keys> <path>`).
     pub async fn generate(
-        &mut self,
+        &self,
         max_new: Option<i64>,
         keys: &str,
         ids: &[u32],
         embeddings: Option<&Path>,
     ) -> std::io::Result<()> {
         let line = gen_line(max_new, keys, ids, embeddings);
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await
     }
 
-    /// The next protocol line: `T id`, `PP read total ms tok_s`, `RESUME n`, `DONE ...`, `ERR msg`.
-    /// Unrecognized lines (`LP ...`, blanks - anything `parse_line` returns `None` for) are
-    /// skipped, like the Python reader's `continue` (`generate()` server.py:3328): only a real
-    /// EOF yields `None`. Returning `None` for a stray line faked "the engine exited" (500)
-    /// while the engine kept running and served the next request warm.
-    pub async fn next(&mut self) -> std::io::Result<Option<Event>> {
-        while let Some(line) = self.lines.next_line().await? {
-            if let Some(ev) = parse_line(&line) {
-                return Ok(Some(ev));
-            }
-        }
-        Ok(None)
+    /// `_send("BYIELD")` (server.py:2556): the control-line yield for a batched request
+    /// that reserved a slot (`slot_claims.add(slot)` before it).
+    pub async fn byield(&self) -> std::io::Result<()> {
+        self.send_line("BYIELD").await
     }
 
     /// `next()` plus the `LP ` line `parse_line` ignores: `run_gen`'s drive needs the
     /// engine's logprob line beside the `T <id>` token before it (`_pump` server.py:1657),
     /// so it reads through this instead of `next()`. Blanks and other stray lines still
     /// `continue` past, and only a real EOF yields `None`.
-    pub async fn next_lp(&mut self) -> std::io::Result<Option<Event>> {
-        while let Some(line) = self.lines.next_line().await? {
+    pub async fn next_lp(&self) -> std::io::Result<Option<Event>> {
+        while let Some(line) = self.next_line().await {
             if let Some(ev) = parse_line_lp(&line) {
                 return Ok(Some(ev));
             }
@@ -215,8 +285,19 @@ impl Engine {
 
     /// The next raw line, for the control answers `parse_line` does not surface (`VRAM k=v`,
     /// `EVICTED ...`, `EVICT_STATUS ...`, `SLEEP k=v`, `WAKE k=v`); `None` at EOF.
-    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        self.lines.next_line().await
+    /// The `_pump` control queue (`self.lines`, server.py:1676): `Ok(None)` is the EOF
+    /// sentinel (:1672-1679, "the engine exited").
+    pub async fn next_line(&self) -> Option<String> {
+        // `recv()`' own `None` (the closed queue) and the pump's `None` EOF sentinel
+        // (:1672-1679) collapse to one `Option<String>`: a closed queue also means "gone".
+        self.ctl_rx.lock().await.recv().await.flatten()
+    }
+
+    /// `_send("BSTOP <slot>")` (server.py:3052, :3063, :3231): stop one batch slot; the
+    /// engine answers its own `BDONE <slot>` which frees the slot (`_release_slot_when_done`
+    /// :2496-2504).
+    pub async fn bstop(&self, slot: usize) -> std::io::Result<()> {
+        self.send_line(&format!("BSTOP {slot}")).await
     }
 }
 
@@ -438,14 +519,15 @@ fn push_u32(s: &mut String, v: u32) {
 impl Engine {
     /// `_send` (server.py:2295-2301): write one line + `\n`, flush; a dead pipe surfaces as an IO
     /// error (the Python side raises `EngineDied` from the `OSError`).
-    async fn send_line(&mut self, text: &str) -> std::io::Result<()> {
-        self.stdin.write_all(format!("{text}\n").as_bytes()).await?;
-        self.stdin.flush().await
+    async fn send_line(&self, text: &str) -> std::io::Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(format!("{text}\n").as_bytes()).await?;
+        stdin.flush().await
     }
 
     /// `vram()` (server.py:1777): `VRAM` (back to the start's reserve) or `VRAM <mib>`; the caller
     /// reads the engine's `VRAM k=v...` answer on `next()` like any other control reply.
-    pub async fn vram(&mut self, reserve_mib: Option<i64>) -> std::io::Result<()> {
+    pub async fn vram(&self, reserve_mib: Option<i64>) -> std::io::Result<()> {
         self.send_line(&format!(
             "VRAM{}",
             reserve_mib.map(|m| format!(" {m}")).unwrap_or_default()
@@ -454,82 +536,87 @@ impl Engine {
     }
 
     /// `cache_evict()` (server.py:1817): `EVICT <keep_prefix> <evict_until>`; answer `EVICTED ...`.
-    pub async fn evict(&mut self, keep_prefix: i64, evict_until: i64) -> std::io::Result<()> {
+    pub async fn evict(&self, keep_prefix: i64, evict_until: i64) -> std::io::Result<()> {
         self.send_line(&format!("EVICT {keep_prefix} {evict_until}"))
             .await
     }
 
     /// `evict_status()` (server.py:1848): `EVICT_STATUS`; answer `EVICT_STATUS ...` (read-only,
     /// answers even with no live session).
-    pub async fn evict_status(&mut self) -> std::io::Result<()> {
+    pub async fn evict_status(&self) -> std::io::Result<()> {
         self.send_line("EVICT_STATUS").await
     }
 
     /// `arena_drop()` (server.py:1749): `ARENA DROP <mib> <path>`; answer `ARENA k=v...`.
-    pub async fn arena_drop(&mut self, mib: i64, path: &str) -> std::io::Result<()> {
+    pub async fn arena_drop(&self, mib: i64, path: &str) -> std::io::Result<()> {
         self.send_line(&format!("ARENA DROP {mib} {path}")).await
     }
 
     /// `helper()` (server.py:1892): `HELPER on|off`; answer `HELPER ... k=v...`.
-    pub async fn helper(&mut self, on: bool) -> std::io::Result<()> {
+    pub async fn helper(&self, on: bool) -> std::io::Result<()> {
         self.send_line(&format!("HELPER {}", if on { "on" } else { "off" }))
             .await
     }
 
     /// `sleep()` (server.py:1920): `SLEEP <level>` (engines advertising `INFO deep_sleep=1`).
-    pub async fn sleep(&mut self, level: i64) -> std::io::Result<()> {
+    pub async fn sleep(&self, level: i64) -> std::io::Result<()> {
         self.send_line(&format!("SLEEP {level}")).await
     }
 
     /// `wake()` (server.py:1951): `WAKE` after `SLEEP`.
-    pub async fn wake(&mut self) -> std::io::Result<()> {
+    pub async fn wake(&self) -> std::io::Result<()> {
         self.send_line("WAKE").await
     }
 
     /// `encode()` (server.py:1986): `ENCODE <ids file> <states file>`.
-    pub async fn encode_cmd(&mut self, ids_path: &str, out_path: &str) -> std::io::Result<()> {
+    pub async fn encode_cmd(&self, ids_path: &str, out_path: &str) -> std::io::Result<()> {
         self.send_line(&format!("ENCODE {ids_path} {out_path}"))
             .await
     }
 
     /// `_session_command("save")` (server.py:3497): `SAVE <path>`; answer `SAVED`.
-    pub async fn save(&mut self, path: &str) -> std::io::Result<()> {
+    pub async fn save(&self, path: &str) -> std::io::Result<()> {
         self.send_line(&format!("SAVE {path}")).await
     }
 
     /// `_session_command("restore")` (server.py:3497): `RESTORE <path>`; answer `RESTORED`.
-    pub async fn restore(&mut self, path: &str) -> std::io::Result<()> {
+    pub async fn restore(&self, path: &str) -> std::io::Result<()> {
         self.send_line(&format!("RESTORE {path}")).await
     }
 
     /// The batched encode/`BGEN` send (server.py:2024): `f"{head} {pairs}\n"` with the head
     /// (`BGEN <slot> <left><keys><pf>`, `ENCB <max> <min>`, ...) and the space-joined pairs built
     /// by the caller; `generate()` above stays the one-at-a-time `GEN` path.
-    pub async fn generate_batched(&mut self, head: &str, pairs: &str) -> std::io::Result<()> {
+    pub async fn generate_batched(&self, head: &str, pairs: &str) -> std::io::Result<()> {
         self.send_line(&format!("{head} {pairs}")).await
     }
 
     /// `cancel()` (server.py:2302): `STOP`, then the caller drains until `DONE`.
-    pub async fn cancel(&mut self) -> std::io::Result<()> {
-        self.stdin.write_all(b"STOP\n").await?;
-        self.stdin.flush().await
+    pub async fn cancel(&self) -> std::io::Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(b"STOP\n").await?;
+        stdin.flush().await
     }
 
     /// `shutdown()` (line_process.py:169): `QUIT`, SIGTERM (drain GPU queues), SIGKILL after a grace.
-    pub async fn shutdown(&mut self) {
-        let _ = self.stdin.write_all(b"QUIT\n").await;
-        let _ = self.stdin.flush().await;
-        if let Some(pid) = self.child.id() {
+    pub async fn shutdown(&self) {
+        {
+            let mut stdin = self.stdin.lock().await;
+            let _ = stdin.write_all(b"QUIT\n").await;
+            let _ = stdin.flush().await;
+        }
+        if let Some(pid) = self.child.lock().unwrap().id() {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         for _ in 0..100 {
-            match self.child.try_wait() {
+            // The std lock is released before the sleep: `try_wait` is polled, never held.
+            match self.child.lock().unwrap().try_wait() {
                 Ok(Some(_)) => return,
                 Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                 Err(_) => return,
             }
         }
-        let _ = self.child.start_kill();
+        let _ = self.child.lock().unwrap().start_kill();
     }
 }
 
@@ -1430,8 +1517,8 @@ mod tests {
     }
 
     /// A stray non-protocol line on the engine's stdout (an `LP ...`, a blank) must not
-    /// end the stream: the Python reader `continue`s past it (`generate()`
-    /// server.py:3328) and only a real EOF is `None`. Returning `None` for a stray line
+    /// end the stream: the pump task `continue`s past it (`_pump` server.py:1676) and
+    /// only a real EOF is the `None` sentinel. Returning `None` for a stray line
     /// is what answered "500 the engine exited" while the engine kept serving the next
     /// request warm (session 01a2b321, 01:14:40).
     #[tokio::test(flavor = "multi_thread")]
@@ -1439,11 +1526,20 @@ mod tests {
         // `tests/fake_strata_engine.sh` prints `READY 0`, an `LP x` line, a blank
         // and `T 5`: the two stray lines must not end the stream.
         let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_strata_engine.sh");
-        let mut engine = Engine::spawn(fake, &[], None, &[]).await.expect("spawn");
+        let engine = Engine::spawn(fake, &[], None, &[]).await.expect("spawn");
         assert_eq!(engine.max_context, 0);
-        match engine.next().await.expect("read") {
-            Some(Event::Token(t)) => assert_eq!(t, 5),
-            other => panic!("expected Token(5), got {other:?}"),
+        // The pump forwards every post-READY line (`_pump` :1634-1679); the drive skips
+        // the unparseable ones. So `next_line()` yields "LP x", then "", then "T 5" —
+        // none of them `None` (EOF). Drain until a Token shows; a stray line returning
+        // `None` is the bug this guards.
+        let mut seen_token = None;
+        for _ in 0..8 {
+            let line = engine.next_line().await.expect("read not EOF");
+            if let Some(Event::Token(t)) = parse_line(&line) {
+                seen_token = Some(t);
+                break;
+            }
         }
+        assert_eq!(seen_token, Some(5), "a stray line must not end the stream");
     }
 }
