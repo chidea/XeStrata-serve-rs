@@ -138,7 +138,23 @@ Implemented routes, as registered in `src/routes.rs`:
   and the end-to-end promotion over a fake engine is covered by
   `src/batch_e2e.rs` (`GEN < BGEN 0 < BGEN 1`, the promoted `BGEN 1 64` wire,
   per-slot `BT`/`BDONE` routing, and the `ERR BGEN:` park-and-retry). `stop`
-  takes at most 4 strings (`OPENAI_MAX_STOP`).
+  takes at most 4 strings (`OPENAI_MAX_STOP`). The drive also ports the
+  oracle's `EngineNonFinite` (#879): a DONE/BDONE whose finish word is
+  `nonfinite` raises at the solo leg (`server.py:2890-2891`), the admission
+  continuation (`not cont and _done_finish()`, :3080-3081) or the BDONE
+  state-drop (:3126-3130, which clears `slot_held`), and the routes map it to
+  the oracle's 503 `server_error` (`except EngineNonFinite`: :13415-13418) —
+  test `solo_done_nonfinite_ends_with_the_engine_nonfinite_message`. The
+  `admission_pending`/`admission_before` bookkeeping (:2779/:3023/:3074/
+  :3123/:3168-3171) is ported with a `last_seq` counter standing in for
+  Python's `self.last is not admission_before` identity: while the
+  admission's DONE is partial, the final figures zero `generated`/`decode_ms`
+  ("a background drain owns the rest", :3185-3187) — untested, the committed
+  `tests/fake_batch_engine.sh` cannot leave `phase = Admit` with a
+  success-path exit. The yielded handoff also writes
+  `slot_held[slot] = prompt[:_yielded[1]]` (:2983-2991). Not ported: the
+  oracle's `_bdone_after_eos` path (no counterpart anywhere in `src/`), so
+  its `admission_pending = False` clear (:3182) is absent.
 - Admission carries a bounded wait (`ADMIT_WAIT_S = 120 s`, no oracle
   constant — this port's safety net): `run_gen` and `batch_take_control`
   return a 503 `overloaded_error` instead of blocking forever on the
