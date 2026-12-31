@@ -14,8 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
-#[derive(Debug, PartialEq)]
-#[derive(Clone)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct EngineInfo {
     pub generated: i64,
     pub prompt_tokens: i64,
@@ -190,8 +189,9 @@ impl Engine {
                         // unparseable or out-of-range slot falls to the control queue like the
                         // oracle's int()/index ValueError does.
                         if !slot_txs.is_empty() {
-                            if let Some(rest) =
-                                line.strip_prefix("BT ").or_else(|| line.strip_prefix("BDONE "))
+                            if let Some(rest) = line
+                                .strip_prefix("BT ")
+                                .or_else(|| line.strip_prefix("BDONE "))
                             {
                                 let head = rest.split_whitespace().next().unwrap_or("");
                                 if let Ok(slot) = head.parse::<usize>() {
@@ -816,6 +816,25 @@ fn renormalised(allowed: &[i32], t: i32, lp: f64, alts: Vec<(i32, f64)>) -> Vec<
     alts
 }
 
+/// One token's streaming logprob delta: the payload a `GenMsg::LpDelta` variant would carry.
+/// `_pump` (server.py:1651, 1657-1658) pairs each `LP <chosen_lp> [id:lp ...]` line with the
+/// id of the `T <id>` line before it (`last_t`, :1666), and `openai_chunks` (:11271-11296)
+/// attaches the entries that spell a chunk to that chunk's `delta` under `content` or
+/// `reasoning_content`; this is one such pair as a typed event, so a streaming route can
+/// emit it before the next token is read.
+#[derive(Debug)]
+pub struct LpDelta {
+    /// The `T <id>` token the `LP` line belongs to (`last_t`, :1666); a line with no token
+    /// before it gives no delta (:11195-11197).
+    pub token: u32,
+    /// The entry's final `"logprob"` (:11207: the renormalised value when
+    /// `allowed_token_ids` named ids, else the line's own `<chosen_lp>`).
+    pub logprob: f64,
+    /// `take()`' one entry for that token (`token`/`logprob`/`bytes`/`top_logprobs`) as
+    /// OpenAI lists them, the incremental decoder (:11204) continuing across deltas.
+    pub entries: Vec<Value>,
+}
+
 /// `LogprobEntries` (server.py:11131-11229): the engine's `LP` lines as OpenAI's
 /// `logprobs.content` entries.
 ///
@@ -904,9 +923,11 @@ impl<'a> LogprobEntries<'a> {
         out
     }
 
-    /// `take()` (server.py:11186-11213): every queued line as an entry, in order.
-    pub fn take(&mut self) -> Vec<Value> {
-        let mut out = Vec::new();
+    /// `take()`' loop body for one queued `(last_t, line)` pair (`_pump` :1657-1658): the
+    /// entry that token completes, as `(token id, logprob, entry)`, or `None` when the
+    /// queue is empty. A line with no token before it or with the stop token is skipped
+    /// (:11195-11197), and one whose values are not finite gives none either (:11201).
+    fn next_entry(&mut self) -> Option<(u32, f64, Value)> {
         while let Some((t, line)) = self.lines.pop_front() {
             // `if t is None or t in self.stop_ids: continue` (:11195-11197)
             let Some(t) = t else { continue };
@@ -920,24 +941,25 @@ impl<'a> LogprobEntries<'a> {
             };
             let b = self.raw(t);
             let token = self.inc_decode(&b);
+            let mut lp = lp;
+            let alts = if self.allowed.is_empty() {
+                alts
+            } else {
+                let alts = renormalised(&self.allowed, t, lp, alts);
+                // :11207 `e["logprob"] = next((v for i, v in alts if i == t), lp)`
+                lp = alts
+                    .iter()
+                    .find(|(i, _)| *i == t)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(lp);
+                alts
+            };
             let mut e = json!({
                 "token": token,
                 "logprob": lp,
                 "bytes": b,
                 "top_logprobs": [],
             });
-            let alts = if self.allowed.is_empty() {
-                alts
-            } else {
-                let alts = renormalised(&self.allowed, t, lp, alts);
-                // :11207 `e["logprob"] = next((v for i, v in alts if i == t), lp)`
-                e["logprob"] = json!(alts
-                    .iter()
-                    .find(|(i, _)| *i == t)
-                    .map(|(_, v)| *v)
-                    .unwrap_or(lp));
-                alts
-            };
             for (i, v) in alts {
                 // :11210-11211: the alternative's bytes, decoded utf-8 (errors="replace").
                 let alt = self.raw(i);
@@ -947,9 +969,32 @@ impl<'a> LogprobEntries<'a> {
                     "bytes": alt,
                 }));
             }
+            return Some((t as u32, lp, e));
+        }
+        None
+    }
+
+    /// `take()` (server.py:11186-11213): every queued line as an entry, in order.
+    pub fn take(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some((_, _, e)) = self.next_entry() {
             out.push(e);
         }
         out
+    }
+
+    /// The next token's streaming delta as `LpDelta` (server.py:1651, 1657-1658 pair the
+    /// `LP` line with the `T <id>` before it; `openai_chunks` :11271-11296 attaches such
+    /// entries to each chunk's `delta`): one queued line as `take()` would render it, so the
+    /// incremental decoder (:11204) carries a partial sequence across deltas. `None` when
+    /// this request's lines are exhausted.
+    pub fn next_delta(&mut self) -> Option<LpDelta> {
+        let (token, logprob, e) = self.next_entry()?;
+        Some(LpDelta {
+            token,
+            logprob,
+            entries: vec![e],
+        })
     }
 
     /// `spell()` (server.py:11149-11171): the entries whose tokens spell `text`, the next
@@ -1514,6 +1559,40 @@ mod tests {
         let e = lps.take();
         assert_eq!(e[0]["logprob"], json!(-0.5));
         assert_eq!(e[0]["top_logprobs"], json!([]));
+    }
+
+    /// `next_delta()`: one queued `(last_t, LP line)` pair (`_pump` server.py:1657-1658) as
+    /// the streaming payload a `GenMsg::LpDelta` would carry - the token id, the entry's
+    /// final logprob (:11207 renormalised over `allowed_token_ids`) and `take()`'s entry -
+    /// and the incremental decoder (:11204) carries a partial sequence across deltas, so the
+    /// joined tokens still spell the reply.
+    #[test]
+    fn logprob_entries_next_delta_matches_take() {
+        use crate::textkit::TextKit;
+        let kit = &mut TextKit::fake();
+        let lines = vec![
+            (Some(195), "LP -0.1 195:-0.1".to_string()), // 0xC3: half of "é"
+            // 0xA9 finishes the character, and the chosen id is one of the named ids so
+            // :11207 takes the renormalised value.
+            (Some(169), "LP -0.5 169:0.0 9:-1.0".to_string()),
+        ];
+        let mut a = LogprobEntries::new(kit, &[2u32], vec![169, 9], lines.clone());
+        let (mut ids, mut lps, mut streamed) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(d) = a.next_delta() {
+            ids.push(d.token);
+            lps.push(d.logprob);
+            streamed.extend(d.entries);
+        }
+        assert_eq!(ids, vec![195u32, 169u32]); // the `T <id>` before each line (`last_t`, :1666)
+                                               // The named id is absent from the first line: `_renormalised` gives `[]` and the entry
+                                               // keeps its own value (:11207); the second line's chosen id takes the renormalised
+                                               // one, `0 - ln(exp(0) + exp(-1))`.
+        assert_eq!(lps[0], -0.1);
+        assert!((lps[1] + (1.0f64 + (-1.0f64).exp()).ln()).abs() < 1e-9);
+        let mut b = LogprobEntries::new(kit, &[2u32], vec![169, 9], lines);
+        assert_eq!(streamed, b.take()); // the same entries, in the same order
+        assert_eq!(streamed[0]["token"], json!("")); // the partial sequence waits ...
+        assert_eq!(streamed[1]["token"], json!("é")); // ... the next delta finishes it
     }
 
     /// A stray non-protocol line on the engine's stdout (an `LP ...`, a blank) must not
