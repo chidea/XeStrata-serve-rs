@@ -28,6 +28,56 @@ fn sse_data(v: &Value) -> SseEvent {
     SseEvent::default().data(serde_json::to_string(v).unwrap())
 }
 
+/// `spell()` (server.py:11149-11171) over the entries a streaming drive queued: the ones
+/// whose token texts spell `text` (both ends on an entry boundary), drained from the queue;
+/// when no such range exists, everything queued is flushed whole (:11171), so a piece the
+/// parser rewrites still accounts for every entry.
+fn spell_pending(pending: &mut Vec<Value>, text: &str) -> Vec<Value> {
+    let joined: String = pending
+        .iter()
+        .map(|e| e["token"].as_str().unwrap_or(""))
+        .collect();
+    let mut at: Vec<usize> = Vec::with_capacity(pending.len() + 1);
+    at.push(0);
+    for e in pending.iter() {
+        at.push(at[at.len() - 1] + e["token"].as_str().unwrap_or("").len());
+    }
+    let mut i = joined.find(text);
+    while let Some(pos) = i {
+        if text.is_empty() {
+            break; // `while i >= 0 and text:` (:11157)
+        }
+        if let Some(a) = at.iter().position(|&x| x == pos) {
+            let end = pos + text.len();
+            if let Some(b) = (a + 1..at.len()).find(|&j| at[j] == end) {
+                return pending.drain(a..b).collect();
+            }
+        }
+        i = joined[pos + 1..].find(text).map(|j| pos + 1 + j);
+    }
+    std::mem::take(pending)
+}
+
+/// `openai_chunks` (:11287-11295): for one chunk's delta, the queued entries that spell its
+/// `reasoning_content` or `content` text, as `{"reasoning_content": [...], "content": [...]}`;
+/// `None` when neither key spells anything (the choice keeps no `logprobs` key).
+fn choice_logprobs(pending: &mut Vec<Value>, d: &Value) -> Option<Value> {
+    let mut o = serde_json::Map::new();
+    for key in ["reasoning_content", "content"] {
+        if let Some(t) = d.get(key).and_then(Value::as_str) {
+            // `if d.get(key):` (:11290): an empty piece spells nothing.
+            if t.is_empty() {
+                continue;
+            }
+            let got = spell_pending(pending, t);
+            if !got.is_empty() {
+                o.insert(key.to_string(), json!(got));
+            }
+        }
+    }
+    (!o.is_empty()).then(|| Value::Object(o))
+}
+
 /// `openai_choices` usage aggregation (server.py:10581-10591): the prompt of the first choice,
 /// every choice's completion tokens summed, `total_tokens = prompt + done`.
 fn add_usage(total: &mut Option<Value>, u: Value) {
@@ -359,6 +409,11 @@ pub async fn chat(
                 // finishing chunk; the non-stream body reads it off the last choice.
                 let mut last_rejected: Vec<Value> = Vec::new();
                 let mut cs = CallStream::default();
+                // `openai_chunks` (:11283-11295): the drive's `LpDelta` entries queue here
+                // (`_pump` :1657-1658 pairs each `LP` line with the `T` before it) and go to
+                // the chunk whose text spells them, under `logprobs.content` or
+                // `logprobs.reasoning_content`.
+                let mut lp_pending: Vec<Value> = Vec::new();
                 while let Some(msg) = rxs.recv().await {
                     let mut items: Vec<SseEvent> = Vec::new();
                     match msg {
@@ -389,14 +444,24 @@ pub async fn chat(
                                     {
                                         crate::api_monitor::append_text(&rec, "reasoning", t);
                                     }
-                                    items.push(sse_data(&ck.chunk_at(d, None, k)));
+                                    let mut chunk = ck.chunk_at(d, None, k);
+                                    // `c["choices"][0].setdefault("logprobs", {})[key] =
+                                    // got` (:11293-11295): only a non-empty spell result
+                                    // creates the key.
+                                    if let Some(l) = choice_logprobs(
+                                        &mut lp_pending,
+                                        &chunk["choices"][0]["delta"],
+                                    ) {
+                                        chunk["choices"][0]["logprobs"] = l;
+                                    }
+                                    items.push(sse_data(&chunk));
                                 }
                             }
                         }
                         GenMsg::Progress => items.push(SseEvent::default().comment("keep-alive")),
-                        // `lp` is not projected: this port keeps logprobs non-stream only
-                        // (a new GenMsg variant would break the anthropic/responses
-                        // matches, outside this port's file set).
+                        // `_pump`'s pair as `LpDelta` (server.py:1657-1658): the entry joins
+                        // the queue the next spelling chunk drains.
+                        GenMsg::LpDelta(d) => lp_pending.extend(d.entries),
                         GenMsg::Finish {
                             finish,
                             events,
@@ -415,7 +480,14 @@ pub async fn chat(
                                             k,
                                         )));
                                     }
-                                    items.push(sse_data(&ck.chunk_at(d, None, k)));
+                                    let mut chunk = ck.chunk_at(d, None, k);
+                                    if let Some(l) = choice_logprobs(
+                                        &mut lp_pending,
+                                        &chunk["choices"][0]["delta"],
+                                    ) {
+                                        chunk["choices"][0]["logprobs"] = l;
+                                    }
+                                    items.push(sse_data(&chunk));
                                 }
                             }
                             add_usage(&mut total, openai::usage(prompt_tokens, generated));
@@ -514,6 +586,10 @@ pub async fn chat(
                         lps.as_mut(),
                     ),
                     GenMsg::Progress => {}
+                    // The non-stream body renders logprobs from the `Finish.lp` deque with
+                    // `take()` (`openai_collect` :11535); a streaming drive's per-delta
+                    // events never arrive here.
+                    GenMsg::LpDelta(_) => {}
                     GenMsg::Finish {
                         finish: f,
                         events,
@@ -721,6 +797,12 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: vision.map(|v| Arc::new(Mutex::new(v))),
             text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
         });
         let body = json!({
             "model": "fake",
@@ -771,6 +853,12 @@ mod tests {
             live_prefill_bits: Arc::new(AtomicU64::new(0)),
             vision: None,
             text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
         })
     }
 
@@ -844,9 +932,79 @@ mod tests {
         assert_eq!(last["choices"][0]["finish_reason"], "stop");
     }
 
+    // `openai_chunks` (server.py:11271-11296): a streaming `logprobs: true` request pairs
+    // each drive `LpDelta` — the `LP` line beside the `T` (`_pump` :1657-1658) — with the
+    // SSE chunk whose delta spells it, under `choices[0].logprobs.content`.
+    #[tokio::test]
+    async fn chat_stream_carries_logprobs_per_delta() {
+        let st = fake_state("fake_lp_engine.sh").await;
+        let body = json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": "x"}],
+            "max_tokens": 64,
+            // `TextKit::fake()`'s template advertises thinking levels (see ghost_request);
+            // pin content mode so the pieces land on `delta.content`.
+            "chat_template_kwargs": {"enable_thinking": false},
+            "stream": true,
+            "logprobs": true,
+            "top_logprobs": 3,
+        });
+        let res = chat(State(Arc::clone(&st)), HeaderMap::new(), JiterJson(body)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 262_144)
+            .await
+            .unwrap();
+        let chunks = sse_chunks(&bytes);
+        let h = chunks
+            .iter()
+            .find(|c| c["choices"][0]["delta"]["content"] == "h")
+            .expect("the chunk for the token with the LP line");
+        assert_eq!(
+            h["choices"][0]["logprobs"]["content"],
+            json!([{
+                "token": "h",
+                "logprob": -0.5,
+                "bytes": [104],
+                "top_logprobs": [{"token": "h", "logprob": -0.5, "bytes": [104]}]
+            }]),
+            "the entry the drive rendered for `LP -0.5 104:-0.5`: {bytes:?}"
+        );
+        // The `T 97` has no `LP` line (`_pump` releases it on `PP`, :1635-1637), so no
+        // entry queues and its chunk keeps no `logprobs` key (:11290-11295); neither does
+        // the role chunk, the finish chunk or the final usage chunk.
+        for c in &chunks {
+            if c["choices"][0]["delta"]["content"] != "h" {
+                assert!(
+                    c["choices"][0].get("logprobs").is_none(),
+                    "a chunk without its own LP line gained a logprobs key: {bytes:?}"
+                );
+            }
+        }
+        // `top_logprobs(req) is None` (:11278): the drive sends no `LpDelta` event for a
+        // plain stream, so no chunk grows the key.
+        let plain = json!({
+            "model": "fake",
+            "messages": [{"role": "user", "content": "x"}],
+            "max_tokens": 64,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "stream": true,
+        });
+        let res = chat(State(st), HeaderMap::new(), JiterJson(plain)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 262_144)
+            .await
+            .unwrap();
+        for c in sse_chunks(&bytes) {
+            assert!(
+                c["choices"][0].get("logprobs").is_none(),
+                "a non-logprobs stream grew a logprobs key: {bytes:?}"
+            );
+        }
+    }
+
     /// `if fin.get("rejected_tool_calls"):` / `if last.get(...)` (server.py:11440,
     /// 11574): a turn the parser read whole (`unread == 0`) answers without the key.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn chat_omits_strata_rejected_tool_calls_when_nothing_was_rejected() {
         let st = fake_state("fake_strata_engine.sh").await;
         let res = chat(State(st), HeaderMap::new(), JiterJson(ghost_request(false))).await;

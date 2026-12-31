@@ -38,6 +38,14 @@ pub enum GenMsg {
         /// for logprobs (`top_logprobs(req)` is None, :2720).
         lp: Vec<(Option<u32>, String)>,
     },
+    /// `_pump`'s LP event (server.py:1651, 1657-1658): one `LP <chosen_lp> [id:lp ...]` line
+    /// paired with the id of the `T <id>` line read before it (`last_t`, :1666), rendered by
+    /// `LogprobEntries::next_delta()` as the entry that token completes. `openai_chunks`
+    /// (:11271-11296) attaches the entries whose tokens spell a chunk's text to that
+    /// chunk's choice under `logprobs.content` or, while it thinks,
+    /// `logprobs.reasoning_content`; this is one such pair as a typed event, so a
+    /// streaming route queues it before the token's own `Events` arrive.
+    LpDelta(engine::LpDelta),
     Error(String),
 }
 
@@ -506,6 +514,12 @@ pub async fn run_gen(
     // until the line after it is read, so a token is never spelled before its logprob is
     // queued beside it.
     let want_lp = engine::top_logprobs(req).is_some();
+    // `openai_chunks` (:11271-11296) wraps only a streaming request's chunks, so only one
+    // gets the per-token `LpDelta` events; a non-streaming request keeps today's `Finish.lp`
+    // deque that `take()` renders into the final object. `allowed_ids` (:9892) feeds each
+    // delta's `LogprobEntries` the same `allowed_token_ids` renormalisation as `take()`.
+    let streaming = req.get("stream").and_then(|v| v.as_bool()) == Some(true);
+    let allowed = engine::allowed_ids(req);
     // `cache_inspector.record` (:9940) needs this request's ids after the spawn moves
     // the task into the runtime (`'static`).
     let ids = ids.to_vec();
@@ -609,7 +623,24 @@ pub async fn run_gen(
                     // `self.lp_lines.append((last_t, line))` (:1657), then the held token
                     // is released once the pair is queued (:1658-1659).
                     if want_lp {
-                        lp_lines.push((last_t, line));
+                        lp_lines.push((last_t, line.clone()));
+                        // A streaming request also gets the pair as `LpDelta` at the moment
+                        // `_pump` queues it: `next_delta()` renders this one line, so a line
+                        // with no `T` before it, the stop token or a non-finite value gives
+                        // no delta and the route queues nothing (:11195-11201). The kit
+                        // borrow ends with the block, so the `parse_tokens` calls keep
+                        // their order; the rearm flag's semantics (55c3fb5) are untouched.
+                        if streaming {
+                            let mut le = engine::LogprobEntries::new(
+                                &mut kit,
+                                &stop_ids,
+                                allowed.clone(),
+                                vec![(last_t, line)],
+                            );
+                            if let Some(d) = le.next_delta() {
+                                let _ = tx.send(GenMsg::LpDelta(d)).await;
+                            }
+                        }
                     }
                     if let Some(t) = held.take() {
                         q.push_back(EngEvent::Token(t));

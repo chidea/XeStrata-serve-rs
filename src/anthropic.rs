@@ -1157,6 +1157,9 @@ impl Emitter {
                     self.feed(&ev, out);
                 }
             }
+            // The Anthropic SSE shape has no logprobs field at all; the drive's per-token
+            // logprob pairs ride past unobserved.
+            GenMsg::LpDelta(_) => {}
             GenMsg::Progress => {}
             GenMsg::Finish {
                 finish,

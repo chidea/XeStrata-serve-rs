@@ -1457,6 +1457,9 @@ pub async fn create(
             while let Some(m) = rx.recv().await {
                 let events: Vec<Value> = match m {
                     GenMsg::Events(v) => asm.feed(&v),
+                    // The Responses SSE shape has no logprobs field; the drive's per-token
+                    // logprob pairs ride past unobserved.
+                    GenMsg::LpDelta(_) => vec![],
                     GenMsg::Progress => vec![asm.in_progress()],
                     // `rejected` is not projected here: the oracle surfaces it on
                     // /v1/chat/completions only (server.py:11440, 11574).
@@ -1513,6 +1516,9 @@ pub async fn create(
                 GenMsg::Events(v) => {
                     asm.feed(&v);
                 }
+                // The non-stream body renders logprobs from the `Finish.lp` deque with
+                // `take()`; a streaming drive's per-delta events never arrive here.
+                GenMsg::LpDelta(_) => {}
                 GenMsg::Progress => {}
                 // `rejected` is not projected here: the oracle surfaces it on
                 // /v1/chat/completions only (server.py:11440, 11574).

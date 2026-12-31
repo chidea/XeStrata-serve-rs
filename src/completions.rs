@@ -138,6 +138,9 @@ pub async fn completions(
                     text.push_str(e.get("text").and_then(|v| v.as_str()).unwrap_or(""));
                 }
             }
+            // `legacy_chunks` (:11349-11360) has no logprobs wrapper; the drive's per-token
+            // logprob pairs ride past unobserved.
+            GenMsg::LpDelta(_) => {}
             GenMsg::Progress => {}
             // `rejected` is not projected here: the oracle surfaces it on
             // /v1/chat/completions only (server.py:11440, 11574).

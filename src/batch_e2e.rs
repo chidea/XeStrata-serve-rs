@@ -184,6 +184,9 @@ mod tests {
                         generated = g;
                     }
                     GenMsg::Error(msg) => panic!("the drive reported an error: {msg}"),
+                    // The drive's per-token logprob pair; the finish probe ignores it like
+                    // Progress.
+                    GenMsg::LpDelta(_) => {}
                     GenMsg::Progress => {}
                 }
             }
