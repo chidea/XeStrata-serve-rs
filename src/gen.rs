@@ -291,6 +291,22 @@ fn merge_tool_ban_keys(logit_bias: Option<&Value>, ban: &[i64], keys: &str) -> S
     format!("{head}{}", engine::logit_bias_entries_key(merged))
 }
 
+/// `StrataEngine.leg_keys` (server.py:2168-2174): the `sampling_keys` for a leg of a
+/// `--batch` request that continues a reply (a slot after the one-at-a-time path, or
+/// that path again): the prompt's last `written` tokens are the reply so far, which
+/// its grammar goes on from (`strata_grammar.reply_tokens = written`).
+fn leg_keys(req: &Value, written: usize) -> String {
+    let mut sampling = crate::sampling::merged_sampling(req);
+    if written > 0 {
+        if let Some(grammar) = sampling.get("strata_grammar").and_then(|g| g.as_object()) {
+            let mut grammar = grammar.clone();
+            grammar.insert("reply_tokens".to_string(), json!(written as u64));
+            sampling["strata_grammar"] = Value::Object(grammar);
+        }
+    }
+    engine::sampling_keys_dict(&sampling)
+}
+
 pub async fn run_gen(
     st: &Arc<AppState>,
     req: &Value,
@@ -736,12 +752,11 @@ async fn batch_take_control(
     ids_len: i64,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, GenError> {
     {
-    let mut b = st.batch.lock().await;
-    b.waiting += 1;
-    b.wait_lens.push(ids_len);
-}
-    let guard = match tokio::time::timeout(ADMIT_WAIT_S, st.ctl.clone().lock_owned()).await
-    {
+        let mut b = st.batch.lock().await;
+        b.waiting += 1;
+        b.wait_lens.push(ids_len);
+    }
+    let guard = match tokio::time::timeout(ADMIT_WAIT_S, st.ctl.clone().lock_owned()).await {
         Ok(g) => g,
         Err(_) => {
             let mut b = st.batch.lock().await;
@@ -771,12 +786,46 @@ async fn batch_take_control(
     Ok(guard)
 }
 
-/// `_control(..., until="DONE"/"BADM")` + `_drain_control` (server.py:2506-2604): read the
-/// control queue with the 0.5 s tick (`Empty`: the cancel check, the one `BYIELD`
-/// reservation, the 10 s heartbeat), the 300 s drain bound as an `Empty`, and EOF as the
-/// oracle's `EngineDied("the engine exited")`. `YIELDED` sets `yielded` (:2532-2534);
+/// The drive's consumer side of the oracle generator's `yield t` - the solo leg's
+/// `out.append(t); yield t` (:2877-2880/:2886-2889), the admit leg's (:3043-3046) and the
+/// slot's `t = int(line.split()[2]); out.append(t); yield t` (:3106-3114): the HTTP layer
+/// feeds the request's one sidecar parse session per id
+/// (`evs = cut(parser.feed(detok.push(t)))`, server.py:9660/:9702/:9782/:9808/:9868) and
+/// streams its events. This port's drive task IS that consumer, so `parse_tokens` runs
+/// here - exactly as the non-batch drive does at :600-602 - and the events go out as
+/// `GenMsg::Events`. `sid` is `None` on a drain (`_drain_control`, :2429-2450: the
+/// consumer left and its ids never reach a parser).
+async fn feed_sidecar(
+    st: &AppState,
+    tx: &tokio::sync::mpsc::Sender<GenMsg>,
+    sid: Option<i64>,
+    t: u32,
+) {
+    let Some(sid) = sid else { return };
+    let v = st
+        .kit
+        .lock()
+        .await
+        .handle(&json!({"op": "parse_tokens", "id": sid, "ids": [t]}));
+    let events = v.get("events").cloned().unwrap_or_else(|| json!([]));
+    let _ = tx.send(GenMsg::Events(events)).await;
+}
+
+/// `_control` (server.py:2361-2427) + `_drain_control` (:2429-2450): read the control
+/// queue with the 0.5 s tick (`Empty`: the cancel check, the one `BYIELD` reservation, the
+/// 10 s heartbeat), the 300 s drain bound as an `Empty`, and EOF as the oracle's
+/// `EngineDied("the engine exited")`. `YIELDED` sets `yielded` (:2532-2534);
 /// `held`/`rearm` pair `T` lines with the `LP ` lines after them exactly as 55c3fb5's solo
 /// drive does (the re-injected token never re-arms `held`).
+/// `drain_until`: `None` = the request's own `_control` read; `Some(true)` =
+/// `_drain_control("DONE")` and `Some(false)` = `_drain_control("BADM")` (:2429-2450, the
+/// finally phase at :3168-3175) - the drain tracks its OWN end line, not `last`.
+/// `solo`: the oracle's `_ctl_mode` - `"solo"` (`:2851`) ends the read at `DONE`
+/// (:2420-2422), `"batch"` (`:3025`) only records the partial DONE (:2405-2408) and keeps
+/// reading until the `BADM <slot> <flag>` after it (:2409-2411). `sid`: the request's one
+/// parse session - `Some` feeds it per id as the HTTP layer does over the generator's
+/// yields (`evs = cut(parser.feed(detok.push(t)))` at :9660/:9702/:9782/:9808/:9868 for
+/// the :2877-2880/:3043-3046 legs); `None` on a drain, whose ids never reach a consumer.
 #[allow(clippy::too_many_arguments)]
 async fn batch_control(
     st: &AppState,
@@ -791,6 +840,9 @@ async fn batch_control(
     reserved: &mut Option<usize>,
     yielded_legs: &mut Vec<EngineInfo>,
     last: &mut Option<EngineInfo>,
+    drain_until: Option<bool>,
+    solo: bool,
+    sid: Option<i64>,
     key: Option<&batch::SlotKey>,
 ) -> Result<ControlOutcome, String> {
     let mut held: Option<u32> = None;
@@ -849,6 +901,9 @@ async fn batch_control(
                     continue;
                 }
                 out.push(t);
+                // `out.append(t); yield t` (:2877-2880) - the HTTP layer feeds the sidecar
+                // parser per yielded id, so this drive does the same and relays its events.
+                feed_sidecar(st, tx, sid, t).await;
                 let _ = tx.send(GenMsg::Progress).await;
             }
             Some(EngEvent::Lp(line)) => {
@@ -857,6 +912,7 @@ async fn batch_control(
                     // (55c3fb5's `rearm` rule: the re-injected line never re-arms `held`).
                     out.push(h);
                     rearm = true;
+                    feed_sidecar(st, tx, sid, h).await; // the same id the consumer yields
                     let _ = tx.send(GenMsg::Progress).await;
                 } else {
                     let _ = line; // no `T` preceded it: `(last_t, LP)` pairs stay ordered
@@ -875,17 +931,48 @@ async fn batch_control(
                 }
             }
             Some(EngEvent::BadM { flag }) => {
-                if matches!(last, Some(_)) {
-                    continue; // `_drain_control(until="BADM")` reads on (:2585-2604)
+                // `_drain_control("BADM")` (server.py:2429-2450; the finally phase calls it
+                // right after `_send("STOP")` at :3168-3175) ends at the NEXT `BADM` line
+                // whatever `last` already holds - the Admit phase's partial DONE must not
+                // make the drain read on forever.
+                if drain_until == Some(false) {
+                    return Ok(ControlOutcome::Badm(flag));
                 }
+                if drain_until == Some(true) {
+                    continue; // `_drain_control("DONE")`: only `DONE`/`ERR` end it (:2447)
+                }
+                // `_control`: `self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1");
+                // return` (:2409-2411). The BADM ends the batch admission's read even after
+                // the partial `DONE` above recorded `last` (`_ctl_mode = "batch"`, :3025:
+                // the `DONE` at :2405-2408 never returns, only :2420-2422's solo check -
+                // and the oracle's own fake engine emits `T` -> `DONE` -> `BADM <slot> 1`,
+                // serve/test_parallel.py:169-179).
                 return Ok(ControlOutcome::Badm(flag));
             }
             Some(EngEvent::Done(info)) => {
-                if matches!(last, Some(_)) {
-                    continue; // `_drain_control(until="DONE")` reads on
+                // `_drain_control("DONE")` (server.py:2429-2450; the finally phase calls it
+                // right after `_send("STOP")` at :3168-3175): `_parse_done` (:2445-2446)
+                // records it and the NEXT `DONE` ends the drain, independent of a
+                // pre-existing `last`.
+                if drain_until == Some(true) {
+                    *last = Some(info);
+                    return Ok(ControlOutcome::Done);
                 }
+                if drain_until == Some(false) {
+                    *last = Some(info); // `_parse_done` (:2445-2446): read, but BADM ends it
+                    continue;
+                }
+                // `_control`: `self._parse_done(line); self._last_done = line` (:2405-2408)
+                // records the partial figures WITHOUT returning; the return is the separate
+                // `if line.startswith("DONE") and self._ctl_mode == "solo":
+                // self._ctl_result = ("done", None); return` (:2420-2422, `_ctl_mode =
+                // "solo"` at :2851). A batch admission (`_ctl_mode = "batch"`, :3025)
+                // records `last` and keeps reading until the `BADM` after it (:2409-2411).
                 *last = Some(info);
-                return Ok(ControlOutcome::Done);
+                if solo {
+                    return Ok(ControlOutcome::Done);
+                }
+                continue;
             }
             Some(EngEvent::Error(msg)) => {
                 // `_control` raises EngineDied on an ERR line (:2573-2574); the phase in
@@ -901,8 +988,10 @@ async fn batch_control(
     }
 }
 
-/// `_drain_control("DONE"/"BADM", born=born)` (server.py:2585-2604): read until the wanted
-/// line or EOF; the 300 s bound is this port's, the oracle's `born` restart check has no
+/// `_drain_control("DONE"/"BADM", born=born)` (server.py:2429-2450): the finally phase
+/// calls it after `_send("STOP")` (:3168-3175) and it returns at the NEXT `until` line -
+/// its own end marker, not a `last` an earlier phase already set. Read until that line or
+/// EOF; the 300 s bound is this port's, the oracle's `born` restart check has no
 /// engine-restart path here.
 async fn drain_control_lines(
     st: &AppState,
@@ -917,12 +1006,26 @@ async fn drain_control_lines(
     reserved: &mut Option<usize>,
     yielded_legs: &mut Vec<EngineInfo>,
     last: &mut Option<EngineInfo>,
-    _until_done: bool,
+    until_done: bool,
     key: Option<&batch::SlotKey>,
 ) -> Result<(), String> {
     match batch_control(
-        st, tx, ids, max_new, want_lp, out, cancel, yielded, byield_sent, reserved, yielded_legs,
-        last, key,
+        st,
+        tx,
+        ids,
+        max_new,
+        want_lp,
+        out,
+        cancel,
+        yielded,
+        byield_sent,
+        reserved,
+        yielded_legs,
+        last,
+        Some(until_done),
+        false,
+        None,
+        key,
     )
     .await
     {
@@ -951,14 +1054,16 @@ async fn read_slot_line(st: &AppState, slot: usize) -> SlotLine {
     })
     .await
     {
-        Ok(Some(line)) => SlotLine::Event(
-            engine::parse_line(&line).unwrap_or_else(|| EngEvent::Progress {
-                read: 0,
-                total: 0,
-                ms: 0.0,
-                tok_s: 0.0,
-            }),
-        ),
+        Ok(Some(line)) => {
+            SlotLine::Event(
+                engine::parse_line(&line).unwrap_or_else(|| EngEvent::Progress {
+                    read: 0,
+                    total: 0,
+                    ms: 0.0,
+                    tok_s: 0.0,
+                }),
+            )
+        }
         Ok(None) => SlotLine::Eof, // the pump's EOF sentinel (:1672-1679)
         Err(_) => SlotLine::Empty,
     }
@@ -1009,9 +1114,9 @@ fn finish_batch_figures(
     // `request_stats`: `reused` is the first leg's (upstream #5318).
     info.reused = earlier[0].reused;
     info.prompt_ms = earlier.iter().map(|l| l.prompt_ms).sum::<f64>() + info.prompt_ms;
-    let reads: Option<i64> = earlier.iter().try_fold(0_i64, |acc, l| {
-        l.prompt_read.map(|r| acc + r)
-    });
+    let reads: Option<i64> = earlier
+        .iter()
+        .try_fold(0_i64, |acc, l| l.prompt_read.map(|r| acc + r));
     if let (Some(sum), Some(reused)) = (reads, info.prompt_read) {
         let fresh = (info.prompt_tokens - reused).max(0);
         info.prompt_read = Some(fresh.min(sum));
@@ -1061,8 +1166,20 @@ async fn finalize_batch(
         }
         let until_done = matches!(phase, Some(Phase::Solo));
         let _ = drain_control_lines(
-            st, tx, ids, max_new, want_lp, out, cancel, yielded, byield_sent, reserved,
-            yielded_legs, last, until_done, key,
+            st,
+            tx,
+            ids,
+            max_new,
+            want_lp,
+            out,
+            cancel,
+            yielded,
+            byield_sent,
+            reserved,
+            yielded_legs,
+            last,
+            until_done,
+            key,
         )
         .await;
     }
@@ -1141,7 +1258,11 @@ pub async fn run_batched(
     // drive, so this bounded wait covers a solo drive still holding it end-to-end.
     let ctx = match tokio::time::timeout(ADMIT_WAIT_S, st.engine.clone().lock_owned()).await {
         Ok(g) => {
-            let ctx = if g.max_context > 0 { g.max_context } else { st.context };
+            let ctx = if g.max_context > 0 {
+                g.max_context
+            } else {
+                st.context
+            };
             drop(g);
             ctx
         }
@@ -1218,6 +1339,8 @@ pub async fn run_batched(
     let keys = merge_tool_ban_keys(req.get("logit_bias"), &ban, keys);
     let embeddings_path = embeddings.map(Path::to_path_buf);
     let ids = ids.to_vec();
+    // Owned copy for the `'static` drive task's `leg_keys` (:2168-2174) at the BGEN head.
+    let req = req.clone();
     // `SlotKey` is owned data (`Chat { cache, first_user, ids }`/`Str`): clone it into the
     // task so the `'static` spawn can borrow it.
     let key = key.cloned();
@@ -1278,6 +1401,9 @@ pub async fn run_batched(
                     match batch_control(
                         &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
                         &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                        None, // `_control` (server.py:2361-2427), not a drain (:2429-2450)
+                        true, // `_ctl_mode = "solo"` (:2851): `DONE` ends the leg (:2420-2422)
+                        Some(sid), // the one parse session sees this leg's ids (:9660 etc.)
                         key.as_ref(),
                     )
                     .await
@@ -1354,14 +1480,29 @@ pub async fn run_batched(
                     b.slot_claims.insert(s);
                 }
                 stop_sent = false;
-                // `_bgen_head(slot, left, keys, pen_from=0, embeddings) + " " + wire`
-                // (:2985-2991): the prompt is the held prefix `slot_held[slot]` + ids.
-                let held_prompt = st.batch.lock().await.slot_held[s].clone();
-                let prompt: Vec<u32> = held_prompt.iter().chain(ids.iter()).copied().collect();
+                // `_bgen_head(slot, left, keys, pen_from=0, embeddings) + " " + wire` with
+                // `prompt = list(ids) + out` / `prompt_wire = ids_wire + ("," +
+                // ",".join(map(str, out)) if out else "")` (:2914-2915): the promoted solo
+                // leg's wire is its own prompt plus what it already wrote (the engine
+                // reuses that prefix); a fresh arrival has `out.is_empty()`, i.e.
+                // `prompt, left = list(ids)` (:2760-2761). The yield write
+                // `slot_held[slot] = prompt[:self._yielded[1]]` (:2983-2991) is `pick_slot`
+                // bookkeeping - `slot_held` never joins the BGEN wire.
+                let prompt: Vec<u32> = ids.iter().chain(out.iter()).copied().collect();
+                // `keys = self.leg_keys(sampling, len(out)) if out else
+                // self.sampling_keys(sampling)` (:2812, :2917): `out` is what this request
+                // has already written - the solo STOP leg's reply (`slot_held[s]` itself
+                // only grows in `finalize_batch`, :3215-3220) - so the continuation's
+                // grammar goes on from its last `out.len()` tokens.
+                let leg = if out.is_empty() {
+                    None
+                } else {
+                    Some(leg_keys(&req, out.len()))
+                };
                 let head = BatchState::bgen_head(
                     s,
                     max_new,
-                    &keys,
+                    leg.as_deref().unwrap_or(&keys),
                     "",
                     embeddings_path.as_deref(),
                 );
@@ -1378,6 +1519,10 @@ pub async fn run_batched(
                 match batch_control(
                     &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
                     &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                    None, // `_control` (server.py:2361-2427), not a drain (:2429-2450)
+                    false, // `_ctl_mode = "batch"` (:3025): the partial DONE only records
+                           // `last` (:2405-2408); the `BADM` after it ends the read (:2409-2411)
+                    Some(sid), // the one parse session sees this leg's ids (:9660 etc.)
                     key.as_ref(),
                 )
                 .await
@@ -1425,6 +1570,12 @@ pub async fn run_batched(
                     SlotLine::Eof => return Err("the engine exited".into()),
                     SlotLine::Event(EngEvent::Bt { id, .. }) => {
                         out.push(id); // `out.append(int(f[2]))` (:3045-3049)
+                        // `t = int(line.split()[2]); out.append(t); ...; yield t`
+                        // (:3106-3114): the HTTP layer feeds this id to the sidecar parser
+                        // (:9660/:9702/:9782/:9808/:9868), so the drive does the same and
+                        // its events reach `GenMsg::Events` - the one parse session opened
+                        // at :1247 then sees every leg's ids, never zero of them.
+                        feed_sidecar(&st, &tx, Some(sid), id).await;
                         let _ = tx.send(GenMsg::Progress).await;
                         if cancel && !stop_sent {
                             stop_sent = true;
@@ -1448,7 +1599,31 @@ pub async fn run_batched(
                         ..
                     }) => {
                         // `_apply_bdone` (:2451-2458, :3070): the slot's own figures
-                        // replace the admission's partial DONE.
+                        // replace the admission's partial DONE. The oracle keeps `self.last`
+                        // as None and guards every later read with `isinstance(self.last,
+                        // dict)`; this drive ends with
+                        // `last.expect("the drive ended with a DONE or BDONE")`, so a BDONE
+                        // that arrives with no prior DONE must create `last` from its own
+                        // fields (the figures a BDONE line never reports stay zero/None).
+                        if last.is_none() {
+                            last = Some(EngineInfo {
+                                generated: 0,
+                                prompt_tokens: 0,
+                                prompt_ms: 0.0,
+                                decode_ms: 0.0,
+                                finish: String::new(),
+                                drafts_accepted: None,
+                                drafts_offered: None,
+                                reused: None,
+                                hits: None,
+                                lookups: None,
+                                ram_blobs: None,
+                                file_blobs: None,
+                                file_mb: None,
+                                prompt_read: None,
+                                offloaded: None,
+                            });
+                        }
                         if let Some(info) = last.as_mut() {
                             info.finish = finish;
                             info.decode_ms += decode_ms.unwrap_or(0.0);
@@ -1491,9 +1666,23 @@ pub async fn run_batched(
         }
         .await;
         finalize_batch(
-            &st, &tx, &ids, max_new, want_lp, phase, slot, ctl_guard, &mut out, &mut cancel,
-            &mut yielded, &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
-            &mut stop_sent, key.as_ref(),
+            &st,
+            &tx,
+            &ids,
+            max_new,
+            want_lp,
+            phase,
+            slot,
+            ctl_guard,
+            &mut out,
+            &mut cancel,
+            &mut yielded,
+            &mut byield_sent,
+            &mut reserved,
+            &mut yielded_legs,
+            &mut last,
+            &mut stop_sent,
+            key.as_ref(),
         )
         .await;
         if let Err(msg) = result {
@@ -1525,7 +1714,12 @@ pub async fn run_batched(
             "decode_ms": info.decode_ms,
         }));
         st.last_prompt.store(info.prompt_tokens, Ordering::Relaxed);
-        let events = match st.kit.lock().await.handle(&json!({"op": "parse_finish", "id": sid})) {
+        let events = match st
+            .kit
+            .lock()
+            .await
+            .handle(&json!({"op": "parse_finish", "id": sid}))
+        {
             Value::Array(a) => json!(a),
             _ => json!([]),
         };
@@ -1737,6 +1931,36 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use tokio::sync::Mutex;
 
+    /// `leg_keys` (server.py:2168-2174): with no `strata_grammar` the keys are the plain
+    /// `sampling_keys(merged_sampling(req))`; a grammar dict gains `reply_tokens =
+    /// written` (the prompt's last `written` tokens are the reply the grammar goes on
+    /// from); `written = 0` adds none. The grammar renders as base64 JSON
+    /// (engine.rs:1313-1318), so equality with `sampling_keys_dict` of the expected
+    /// merged dict is the "contains `reply_tokens=3`" check.
+    #[test]
+    fn leg_keys_adds_reply_tokens_to_grammar() {
+        let req = json!({
+            "temperature": 1.0,
+            "strata_grammar": {"type": "json_schema", "schema": {"x": 1}},
+        });
+        // no grammar: the keys are unchanged vs `sampling_keys(merged_sampling(req))`
+        let plain = json!({"temperature": 1.0});
+        assert_eq!(
+            leg_keys(&plain, 3),
+            engine::sampling_keys_dict(&crate::sampling::merged_sampling(&plain))
+        );
+        // grammar dict + written=3: the emitted keys are `sampling_keys` of the merged
+        // dict with `reply_tokens: 3` inside `strata_grammar`
+        let mut expect = crate::sampling::merged_sampling(&req);
+        expect["strata_grammar"]["reply_tokens"] = json!(3);
+        assert_eq!(leg_keys(&req, 3), engine::sampling_keys_dict(&expect));
+        // written=0: no `reply_tokens` is added
+        assert_eq!(
+            leg_keys(&req, 0),
+            engine::sampling_keys_dict(&crate::sampling::merged_sampling(&req))
+        );
+    }
+
     /// `run()`'s `finally: Path(emb).unlink(missing_ok=True)` (server.py:10035): the
     /// combined `.sve` file a vision request wrote (`_prepare` :8510) is unlinked once
     /// the generation task ends, so a repeated request never reads a stale one.
@@ -1790,7 +2014,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
         let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), Some(&combined))
             .await
@@ -1856,7 +2080,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         let req = json!({
             "model": "fake",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1877,13 +2101,13 @@ mod tests {
                     GenMsg::Events(events) => {
                         if let Some(arr) = events.as_array() {
                             for e in arr {
-                                text.push_str(
-                                    e.get("text").and_then(|v| v.as_str()).unwrap_or(""),
-                                );
+                                text.push_str(e.get("text").and_then(|v| v.as_str()).unwrap_or(""));
                             }
                         }
                     }
-                    GenMsg::Finish { finish: f, lp: l, .. } => {
+                    GenMsg::Finish {
+                        finish: f, lp: l, ..
+                    } => {
                         finish = Some(f);
                         lp = l;
                     }
@@ -1946,7 +2170,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         let req = json!({
             "model": "fake",
             "messages": [{"role": "user", "content": "hi"}],
@@ -1960,7 +2184,10 @@ mod tests {
             let mut finish: Option<String> = None;
             let mut lp: Vec<(Option<u32>, String)> = Vec::new();
             while let Some(msg) = rx.recv().await {
-                if let GenMsg::Finish { finish: f, lp: l, .. } = msg {
+                if let GenMsg::Finish {
+                    finish: f, lp: l, ..
+                } = msg
+                {
                     finish = Some(f);
                     lp = l;
                 }
@@ -2053,7 +2280,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
         let mut rx = run_gen(&state, &req, None, &[0], "k", Some(8), None)
             .await
@@ -2156,7 +2383,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         // `enable_thinking: false`: with the template's thinking levels on, the
         // parser holds the `<tool_call>` opener inside the thinking span and
         // emits the whole document as `reasoning` text (:252-256), so the call
@@ -2513,7 +2740,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-});
+        });
         let mut rx = run_gen(
             &state,
             &json!({"max_tokens": 64, "chat_template_kwargs": {"enable_thinking": false}}),
