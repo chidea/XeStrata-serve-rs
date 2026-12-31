@@ -16,3 +16,6 @@ __pycache__/
 # editor / OS noise
 *.swp
 .DS_Store
+
+# codegraph index (local tool output)
+/.codegraph/
