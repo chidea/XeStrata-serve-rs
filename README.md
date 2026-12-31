@@ -104,19 +104,20 @@ Implemented routes, as registered in `src/routes.rs`:
 
 ## Not implemented (use serve/server.py for these)
 
-- `/v1/embeddings` and `/v1/audio/*` have no oracle HTTP route in
-  `serve/server.py` (the oracle's "embeddings" are the vision `GENI` `.sve`
-  files), so there is nothing to port; `GENI` embeddings are used by the
-  vision chat path.
+- `/v1/embeddings` and `/v1/audio/*`: the oracle (`serve/server.py`) exposes
+  no such HTTP route — its "embeddings" are the vision `GENI` `.sve` files —
+  so there is nothing reference-backed to port; these endpoints are out of
+  scope for an oracle-backed port.
 - The engine `LP` lines and the `logprobs` response object are ported
   (`logprobs.content` with the incremental UTF-8 decode and
   `allowed_token_ids` renormalisation), but non-stream only: the oracle
   streams logprobs per delta (`openai_chunks`), which needs a `GenMsg`
   variant this port does not add.
-- `ARENA DROP` and `HELPER` are ported (`src/cache.rs`: `arena_drop`,
-  `helper`) but have no oracle call site in this port yet (no `KeptArena`
-  image unload, no card_lease multi-card layer), so they stay `pub` engine-level
-  orchestration awaiting a caller. `SAVE`/`RESTORE` (`session_file`) now has its
+- `ARENA DROP` and `HELPER` are ported senders with no call site —
+  `arena_drop` (`src/cache.rs:207`) and `helper` (`src/cache.rs:230`) — because
+  this standalone port carries no `KeptArena` image-unload trigger and no
+  `card_lease` multi-card layer; they remain a documented limitation, not
+  pending wiring. `SAVE`/`RESTORE` (`session_file`) now has its
   call site: `--slot-save-path DIR` (`main.rs:363` -> `AppState.slot_save_path`)
   gates `POST /slots/{id}?action=save|restore {"filename": NAME}`
   (`routes.rs:slot_action`, server.py:6674-6757) — 501 when the flag is unset or
