@@ -125,7 +125,7 @@ Implemented routes, as registered in `src/routes.rs`:
   404 when `restore` names no saved file.
 - The `--batch` `BGEN` slot state model (`src/batch.rs`: `BGEN`/`BT`/`BDONE`/
   `BADM`/`BSTOP`, `SLOT_PARK_S=2.0`, `BGEN_REFUSALS_MAX=6`) and the async
-  `run_batched` drive loop (`src/gen.rs:1125`: the solo leg, the `pick_slot`
+  `run_batched` drive loop (`src/gen.rs:1277`: the solo leg, the `pick_slot`
   -> `BGEN` -> `BADM` admit, the per-slot `BT`/`BDONE` read through
   `AppState.slot_rx`, and `BSTOP`) are ported, and `Engine::spawn` builds one
   slot queue per `INFO batch_slots=N`. `run_gen` now fans out to `run_batched`
