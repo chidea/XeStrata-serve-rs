@@ -1813,6 +1813,12 @@ mod tests {
             live_prefill_bits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             vision: None,
             text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
         })
     }
 

@@ -813,7 +813,11 @@ fn slot_filename_problem(name: &str) -> Option<&'static str> {
 /// The oracle's `error(code, message)` (server.py:6677-6679): `invalid_request_error` under 500,
 /// `server_error` at or above.
 fn slot_error(code: u16, message: impl Into<String>) -> Response {
-    let type_ = if code < 500 { "invalid_request_error" } else { "server_error" };
+    let type_ = if code < 500 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    };
     json_resp(
         StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         json!({"error": {"code": code, "message": message.into(), "type": type_}}),
@@ -1231,7 +1235,7 @@ mod tests {
             ctl: Arc::new(tokio::sync::Mutex::new(())),
             slot_rx: Vec::new(),
             slot_save_path: None,
-})
+        })
     }
 
     async fn capabilities_body(st: Arc<AppState>) -> Value {

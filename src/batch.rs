@@ -505,8 +505,8 @@ use Engine as _EngineDocLink;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use crate::engine::Event;
+    use serde_json::json;
 
     fn info(batch: i64) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
