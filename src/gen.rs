@@ -898,7 +898,11 @@ async fn batch_control(
                 }
                 // `if not yielded and not byield_sent and (len(yielded_legs) >= YIELDS_MAX or
                 // shorter_waiting(len(ids)))` (:2549-2556): claim a slot early, reserve.
-                if !*yielded
+                // `on_quiet=give_way` is a `_control` parameter only (server.py:2361-2386):
+                // `_drain_control` (:2429-2450) has no on_quiet, so a STOP drain never
+                // claims a slot or writes BYIELD while the engine wraps up.
+                if drain_until.is_none()
+                    && !*yielded
                     && byield_sent.is_none()
                     && (yielded_legs.len() as i64 >= batch::YIELDS_MAX
                         || st.batch.lock().await.shorter_waiting(ids.len() as i64))
@@ -1440,7 +1444,12 @@ pub async fn run_batched(
                     .await
                     {
                         Ok(ControlOutcome::Done) => {}
-                        Ok(ControlOutcome::Badm(_)) => unreachable!("solo reads until DONE"),
+                        // `_control` returns ("badm", ...) at a `BADM` line in ANY mode
+                        // (:2409-2411); the solo phase ignores `_ctl_result` and continues
+                        // with `phase = "none"` once its DONE was read (:2875), so a stray
+                        // BADM ends the leg like a DONE — never a panic that would skip
+                        // `finalize_batch` and leak `slot_busy`.
+                        Ok(ControlOutcome::Badm(_)) => {}
                         Err(msg) => return Err(msg),
                     }
                     // `_done_finish(self.last["finish"])` (:2907-2913): the engine's word.
@@ -1463,8 +1472,21 @@ pub async fn run_batched(
                         carry = Some(batch_carry_leg(carry, info));
                     }
                     going_solo = false;
+                    // `if self._yielded is not None and reserved is not None and
+                    // self._yielded[0] == reserved: slot, reserved = reserved, None;
+                    // yielded_slot = True` (:2896-2900): the engine honored this leg's own
+                    // BYIELD on that slot, so the read goes on there — no second `BGEN`.
+                    if byield_sent.map(|(s, _)| reserved == Some(s)).unwrap_or(false) {
+                        slot = reserved.take();
+                        continue; // the guarded admit block below is skipped
+                    }
                     continue; // the slot path below admits the continuation
                 }
+                // `if slot is None:` guards the whole admit block (:2904-2917): a slot
+                // already handed over by the solo leg's own BYIELD (`slot, reserved =
+                // reserved, None`, :2896-2900) re-enters the slot phase directly, never a
+                // second `BGEN` on the same slot.
+                if slot.is_none() {
                 if ctl_guard.is_none() {
                     ctl_guard = Some(
                         batch_take_control(&st, ids.len() as i64)
@@ -1582,6 +1604,7 @@ pub async fn run_batched(
                         attempts += 1;
                         continue;
                     }
+                }
                 }
             }
             // The slot phase (:3029-3148): `BT <slot> <id>` appends, `BDONE` ends it.
