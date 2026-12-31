@@ -180,6 +180,10 @@ pub fn clamp_max_new(
     Ok(max_new)
 }
 
+/// The oracle's `raise EngineNonFinite("the engine's logits became non-finite (upstream
+/// Strata #879)")` text (:2891, :3081, :3130).
+const NONFINITE_MESSAGE: &str = "the engine's logits became non-finite (upstream Strata #879)";
+
 /// What `run_gen` can refuse before the GEN line goes out: an HTTP body (sidecar/engine pipe,
 /// EngineStarting 529) or the ContextOverflow numbers (400 `invalid_request_error` on the
 /// OpenAI routes, `anthropic_text()` on /v1/messages).
@@ -187,6 +191,13 @@ pub fn clamp_max_new(
 pub enum GenError {
     Http(StatusCode, Value),
     Overflow(Overflow),
+    /// `EngineNonFinite` (server.py:691-693): "#879: the engine's DONE (or a slot's BDONE)
+    /// said `nonfinite`: a window's logits held a NaN or an infinity." The oracle raises it as
+    /// a `ValueError` and its route answers `except EngineNonFinite as e: #879, twice: not
+    /// the request's fault` with 503 `{"error": {"type": "server_error", "message": str(e)}}`
+    /// (:13415-13418; the /v1/responses route :15288-15290 is the same body), so this arm
+    /// mirrors that shape.
+    NonFinite,
 }
 
 impl GenError {
@@ -194,6 +205,7 @@ impl GenError {
         match self {
             GenError::Overflow(_) => StatusCode::BAD_REQUEST,
             GenError::Http(s, _) => *s,
+            GenError::NonFinite => StatusCode::SERVICE_UNAVAILABLE, // :13415-13418
         }
     }
     /// The OpenAI /v1 body (`api_error_body`, server.py:11045).
@@ -203,6 +215,10 @@ impl GenError {
                 openai::error_body(400, &o.message, Some("invalid_request_error"), None, None)
             }
             GenError::Http(_, b) => b.clone(),
+            // :13415-13418: `{"error": {"type": "server_error", "message": str(e)}}`
+            GenError::NonFinite => {
+                openai::error_body(503, NONFINITE_MESSAGE, Some("server_error"), None, None)
+            }
         }
     }
     fn http_message(&self) -> String {
@@ -214,6 +230,7 @@ impl GenError {
                 .unwrap_or("bad request")
                 .to_string(),
             GenError::Overflow(o) => o.message.clone(),
+            GenError::NonFinite => NONFINITE_MESSAGE.to_string(),
         }
     }
     /// The message for a route that flattens the error (the Responses route's `server_error`).
@@ -225,6 +242,8 @@ impl GenError {
         match self {
             GenError::Overflow(o) => o.anthropic_text(),
             GenError::Http(..) => self.http_message(),
+            // oracle 503 handler: `str(e)` = NONFINITE_MESSAGE (:13415-13418)
+            GenError::NonFinite => self.http_message(),
         }
     }
 }
@@ -857,6 +876,9 @@ async fn feed_sidecar(
 /// parse session - `Some` feeds it per id as the HTTP layer does over the generator's
 /// yields (`evs = cut(parser.feed(detok.push(t)))` at :9660/:9702/:9782/:9808/:9868 for
 /// the :2877-2880/:3043-3046 legs); `None` on a drain, whose ids never reach a consumer.
+/// `last_seq` counts every `*last = Some(...)` write, standing in for Python's object
+/// identity: the drive compares it with the value recorded at the BGEN send to decide
+/// whether `self.last is not admission_before` (`:3185`).
 #[allow(clippy::too_many_arguments)]
 async fn batch_control(
     st: &AppState,
@@ -871,6 +893,7 @@ async fn batch_control(
     reserved: &mut Option<usize>,
     yielded_legs: &mut Vec<EngineInfo>,
     last: &mut Option<EngineInfo>,
+    last_seq: &mut u64,
     drain_until: Option<bool>,
     solo: bool,
     sid: Option<i64>,
@@ -991,10 +1014,12 @@ async fn batch_control(
                 // pre-existing `last`.
                 if drain_until == Some(true) {
                     *last = Some(info);
+                    *last_seq += 1; // a new `self.last` object (`is not admission_before`, :3185)
                     return Ok(ControlOutcome::Done);
                 }
                 if drain_until == Some(false) {
                     *last = Some(info); // `_parse_done` (:2445-2446): read, but BADM ends it
+                    *last_seq += 1;
                     continue;
                 }
                 // `_control`: `self._parse_done(line); self._last_done = line` (:2405-2408)
@@ -1004,6 +1029,7 @@ async fn batch_control(
                 // "solo"` at :2851). A batch admission (`_ctl_mode = "batch"`, :3025)
                 // records `last` and keeps reading until the `BADM` after it (:2409-2411).
                 *last = Some(info);
+                *last_seq += 1;
                 if solo {
                     return Ok(ControlOutcome::Done);
                 }
@@ -1041,9 +1067,10 @@ async fn drain_control_lines(
     reserved: &mut Option<usize>,
     yielded_legs: &mut Vec<EngineInfo>,
     last: &mut Option<EngineInfo>,
+    last_seq: &mut u64,
     until_done: bool,
     key: Option<&batch::SlotKey>,
-) -> Result<(), String> {
+) -> Result<Option<bool>, String> {
     match batch_control(
         st,
         tx,
@@ -1057,6 +1084,7 @@ async fn drain_control_lines(
         reserved,
         yielded_legs,
         last,
+        last_seq,
         Some(until_done),
         false,
         None,
@@ -1064,7 +1092,10 @@ async fn drain_control_lines(
     )
     .await
     {
-        Ok(ControlOutcome::Done) | Ok(ControlOutcome::Badm(_)) => Ok(()),
+        // `line = self._drain_control("BADM", born=born)` (:3168-3171): the BADM flag is
+        // the line's `f[2] == "1"`; a DONE-ended drain has no BADM line (`None`).
+        Ok(ControlOutcome::Badm(flag)) => Ok(Some(flag)),
+        Ok(ControlOutcome::Done) => Ok(None),
         Err(msg) => Err(msg),
     }
 }
@@ -1183,6 +1214,8 @@ async fn finalize_batch(
     reserved: &mut Option<usize>,
     yielded_legs: &mut Vec<EngineInfo>,
     last: &mut Option<EngineInfo>,
+    admission_pending: &mut bool,
+    last_seq: &mut u64,
     stop_sent: &mut bool,
     key: Option<&batch::SlotKey>,
 ) {
@@ -1200,7 +1233,8 @@ async fn finalize_batch(
             let _ = st.engine.lock().await.cancel().await;
         }
         let until_done = matches!(phase, Some(Phase::Solo));
-        let _ = drain_control_lines(
+        // `except EngineDied: pass` (:3176-3177): a dead engine ends the drain silently.
+        let badm = drain_control_lines(
             st,
             tx,
             ids,
@@ -1213,10 +1247,21 @@ async fn finalize_batch(
             reserved,
             yielded_legs,
             last,
+            last_seq,
             until_done,
             key,
         )
-        .await;
+        .await
+        .unwrap_or(None);
+        // `line = self._drain_control("BADM", born=born); if line and
+        // line.startswith("BADM "): admission_pending = line.split()[2:3] == ["1"]`
+        // (:3168-3171): only the admit phase's drain reads BADM - the abandoned
+        // admission's flag 1 means a background drain owns the rest of the figures.
+        if matches!(phase, Some(Phase::Admit)) {
+            if let Some(flag) = badm {
+                *admission_pending = flag;
+            }
+        }
     }
     // `if holding: self.ctl.release()` (:3176-3177) - the guard drops at the end of this
     // function; tokio's Mutex hands the lock to the next waiter.
@@ -1249,12 +1294,10 @@ async fn finalize_batch(
         }
         // `same_engine and (cancel or not out) and not slot_held[slot] ->
         // slot_lease.restore_on_abort()` (:3235-3240): the port has no card_lease layer, so
-        // there is no prev_key/prev_prompt to restore - only the busy flag falls back.
-        if (*cancel || out.is_empty()) && st.batch.lock().await.slot_held[s].is_empty() {
-            let mut b = st.batch.lock().await;
-            b.slot_busy[s] = false;
-            b.slot_claims.remove(&s);
-        } else {
+        // there is no prev_key/prev_prompt to restore - only the busy flag falls back. The
+        // condition's two branches were identical here (no lease to restore either way), so
+        // the single block stands: every exit frees `slot_busy`/`slot_claims` the same way.
+        {
             let mut b = st.batch.lock().await;
             b.slot_busy[s] = false;
             b.slot_claims.remove(&s);
@@ -1401,6 +1444,15 @@ pub async fn run_batched(
         let mut reserved: Option<usize> = None;
         let mut yielded_legs: Vec<EngineInfo> = Vec::new();
         let mut last: Option<EngineInfo> = None;
+        // `admission_pending, admission_before = False, None` (:2779): the admission's DONE
+        // is partial until BADM 0 or BDONE. Rust has no object identity to test `self.last
+        // is not admission_before` (:3185), so `last_seq` counts every `*last = Some(...)`
+        // write in `batch_control` and `admission_before` records that counter at the BGEN
+        // send (:3023): `Some(s) != last_seq` stands for `is not`, and `None` for the
+        // oracle's `admission_before = None` (no `self.last` dict yet).
+        let mut admission_pending = false;
+        let mut admission_before: Option<u64> = None;
+        let mut last_seq = 0_u64;
         let mut stop_sent = false;
         let mut going_solo = false;
         let mut solo_again = 0_i64;
@@ -1436,6 +1488,7 @@ pub async fn run_batched(
                     match batch_control(
                         &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
                         &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                        &mut last_seq,
                         None, // `_control` (server.py:2361-2427), not a drain (:2429-2450)
                         true, // `_ctl_mode = "solo"` (:2851): `DONE` ends the leg (:2420-2422)
                         Some(sid), // the one parse session sees this leg's ids (:9660 etc.)
@@ -1451,6 +1504,12 @@ pub async fn run_batched(
                         // `finalize_batch` and leak `slot_busy`.
                         Ok(ControlOutcome::Badm(_)) => {}
                         Err(msg) => return Err(msg),
+                    }
+                    // `if self._done_finish() == "nonfinite": raise EngineNonFinite`
+                    // (:2890-2891): the solo leg is never promoted to a slot, so its
+                    // `DONE`'s word ends the request with the oracle's message.
+                    if last.as_ref().map(|i| i.finish.as_str()) == Some("nonfinite") {
+                        return Err(GenError::NonFinite.message());
                     }
                     // `_done_finish(self.last["finish"])` (:2907-2913): the engine's word.
                     if reused0.is_none() {
@@ -1475,8 +1534,18 @@ pub async fn run_batched(
                     // `if self._yielded is not None and reserved is not None and
                     // self._yielded[0] == reserved: slot, reserved = reserved, None;
                     // yielded_slot = True` (:2896-2900): the engine honored this leg's own
-                    // BYIELD on that slot, so the read goes on there — no second `BGEN`.
-                    if byield_sent.map(|(s, _)| reserved == Some(s)).unwrap_or(false) {
+                    // BYIELD on that slot, so the read goes on there - no second `BGEN`.
+                    // `self.slot_held[slot] = list(prompt[:self._yielded[1]])` (:2983-2991)
+                    // rides the same handoff: the session the slot keeps is the prompt up
+                    // to the yield's read count - the `(slot, yielded_legs.len() + 1)` pair
+                    // `give_way` recorded (:935) - over `prompt = list(ids) + out`
+                    // (:2914-2915); Python's `[:n]` clamps, so `min` keeps the slice legal.
+                    if let Some((s, reads)) =
+                        byield_sent.filter(|(s, _)| reserved == Some(*s))
+                    {
+                        let prompt_len = ids.len() + out.len();
+                        st.batch.lock().await.slot_held[s] =
+                            ids.iter().chain(out.iter()).copied().take(reads.min(prompt_len)).collect();
                         slot = reserved.take();
                         continue; // the guarded admit block below is skipped
                     }
@@ -1569,9 +1638,15 @@ pub async fn run_batched(
                 }
                 // `self.slot_held[slot] = []` (:2993): the fresh session holds no prefix.
                 st.batch.lock().await.slot_held[s] = Vec::new();
+                // `admission_pending, admission_before = True, self.last` (:3023): from the
+                // `BGEN` send until BADM 0 (:3074) or the slot's BDONE (:3123), the
+                // admission's DONE only partially reports this request.
+                admission_pending = true;
+                admission_before = last.as_ref().map(|_| last_seq);
                 match batch_control(
                     &st, &tx, &ids, max_new, want_lp, &mut out, &mut cancel, &mut yielded,
                     &mut byield_sent, &mut reserved, &mut yielded_legs, &mut last,
+                    &mut last_seq,
                     None, // `_control` (server.py:2361-2427), not a drain (:2429-2450)
                     false, // `_ctl_mode = "batch"` (:3025): the partial DONE only records
                            // `last` (:2405-2408); the `BADM` after it ends the read (:2409-2411)
@@ -1581,6 +1656,19 @@ pub async fn run_batched(
                 .await
                 {
                     Ok(ControlOutcome::Badm(flag)) => {
+                        // `cont = bool(self._ctl_result and self._ctl_result[1]);
+                        // admission_pending = cont` (:3073-3074): BADM 0 ends the read with
+                        // no slot, so nothing is partial anymore; BADM 1 keeps the
+                        // admission's figures partial until the slot's BDONE (:3123).
+                        admission_pending = flag;
+                        // `if not cont and self._done_finish() == "nonfinite": raise`
+                        // (:3080-3081) - the admission's `DONE` ended the read without a
+                        // slot, so its word ends the request.
+                        if !flag
+                            && last.as_ref().map(|i| i.finish.as_str()) == Some("nonfinite")
+                        {
+                            return Err(GenError::NonFinite.message());
+                        }
                         // `BADM <slot> <flag>` (:3005-3008): flag 1 admits the session.
                         if flag {
                             phase = Some(Phase::Slot);
@@ -1685,9 +1773,23 @@ pub async fn run_batched(
                                 info.generated = g;
                             }
                         }
+                        // `self._apply_bdone(f); admission_pending = False` (:3121-3123):
+                        // the slot's own figures replace the admission's partial DONE.
+                        admission_pending = false;
                         st.batch.lock().await.slot_live[s] = None; // :3075
                         let finish_now =
                             last.as_ref().map(|i| i.finish.as_str()).unwrap_or("");
+                        // `if f[3:4] == ["nonfinite"]: self.slot_held[slot] = []; raise
+                        // EngineNonFinite` (:3126-3130): the engine dropped the slot's
+                        // state, so the held prefix goes empty too; `phase = "none"`
+                        // (:3122) keeps `finalize_batch` from re-extending it. The oracle's
+                        // `conv_checkpoints.clear_slot(slot)` (:3129) has no layer in this
+                        // port.
+                        if finish_now == "nonfinite" {
+                            phase = None;
+                            st.batch.lock().await.slot_held[s] = Vec::new();
+                            return Err(GenError::NonFinite.message());
+                        }
                         if finish_now == "cancel" {
                             // `_may_go_solo` promoted the request: go back to the solo
                             // path with the carried prefix (:3129-3148).
@@ -1735,6 +1837,8 @@ pub async fn run_batched(
             &mut reserved,
             &mut yielded_legs,
             &mut last,
+            &mut admission_pending,
+            &mut last_seq,
             &mut stop_sent,
             key.as_ref(),
         )
@@ -1744,6 +1848,20 @@ pub async fn run_batched(
             let _ = tx.send(GenMsg::Error(msg)).await;
             drop_embeddings(&embeddings_path);
             return;
+        }
+        // `if admission_pending and isinstance(self.last, dict) and (self.last is not
+        // admission_before or carry): self.last = {**self.last, "generated": None,
+        // "decode_ms": None}` (:3185-3187): a background drain owns the rest, so the
+        // admission's one token and time are not this request's totals. `isinstance(self.last,
+        // dict)` is `last.is_some()`; this port's figures have no `None`, so 0/0.0 stand for
+        // the oracle's `None` before `add_carry`/`reused0` fold them in (:3188-3200).
+        if admission_pending {
+            if let Some(info) = last.as_mut() {
+                if admission_before.map(|s| s != last_seq).unwrap_or(true) || carry.is_some() {
+                    info.generated = 0;
+                    info.decode_ms = 0.0;
+                }
+            }
         }
         // #1869 figures over the last DONE/BDONE: the legs' carry totals, then the yield
         // legs' `prefill_leg_stats`; `reused0` is the first read's reused (:3188-3189).
@@ -2079,6 +2197,102 @@ mod tests {
         assert!(
             !combined.exists(),
             "the combined .sve must be unlinked at the end"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `EngineNonFinite` (server.py:691-693, #879): the solo leg's `DONE` line reads its
+    /// finish word at f[5] (`_parse_done`, engine.rs:384), so `if self._done_finish() ==
+    /// "nonfinite": raise EngineNonFinite` (:2890-2891, "never promoted to a slot") ends the
+    /// drive with the oracle's message. `finalize_batch` still runs its STOP drain
+    /// (:3168-3175; the fixture answers `STOP` with its own `DONE`), then the consumer sees
+    /// `GenMsg::Error` (:1743-1746).
+    #[tokio::test]
+    async fn solo_done_nonfinite_ends_with_the_engine_nonfinite_message() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "xv-nf-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("fake_nonfinite_engine.sh");
+        // The `DONE 2 5 0.0 10.0 nonfinite` shape is the neighboring fixtures'
+        // (`tests/fake_stop_engine.sh`' `DONE 3 5 0.0 10.0 length`) with the finish word
+        // replaced by `nonfinite`.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo "READY 8192"
+while IFS= read -r line; do
+    case "$line" in
+        QUIT) break ;;
+        STOP) echo "DONE 0 5 0.0 10.0 nonfinite" ;;
+        GEN*)
+            echo "T 104"
+            echo "T 999"
+            echo "DONE 2 5 0.0 10.0 nonfinite"
+            ;;
+    esac
+done
+"#,
+        )
+        .expect("fixture script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture executable");
+        let state = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(script.to_str().expect("utf-8 path"), &[], None, &[])
+                    .await
+                    .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+        });
+        let req = json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}]});
+        let mut rx = run_batched(state.clone(), &req, None, &[0], "k", Some(8), None, None)
+            .await
+            .expect("run_batched");
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut err = None;
+            while let Some(msg) = rx.recv().await {
+                if let GenMsg::Error(m) = msg {
+                    err = Some(m);
+                }
+            }
+            err
+        })
+        .await
+        .expect("the drive must end with the NonFinite error, not hang");
+        assert_eq!(
+            err.as_deref(),
+            Some("the engine's logits became non-finite (upstream Strata #879)"),
+            "the solo leg's `DONE ... nonfinite` must raise EngineNonFinite (:2890-2891)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
