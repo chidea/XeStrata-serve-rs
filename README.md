@@ -108,11 +108,11 @@ Implemented routes, as registered in `src/routes.rs`:
   no such HTTP route — its "embeddings" are the vision `GENI` `.sve` files —
   so there is nothing reference-backed to port; these endpoints are out of
   scope for an oracle-backed port.
-- The engine `LP` lines and the `logprobs` response object are ported
-  (`logprobs.content` with the incremental UTF-8 decode and
-  `allowed_token_ids` renormalisation), but non-stream only: the oracle
-  streams logprobs per delta (`openai_chunks`), which needs a `GenMsg`
-  variant this port does not add.
+- The engine `LP` lines and the `logprobs` response object are ported for
+  both modes (`logprobs.content` with the incremental UTF-8 decode and
+  `allowed_token_ids` renormalisation): non-stream returns the final object,
+  streaming emits `GenMsg::LpDelta` per line so each SSE chunk carries
+  `choices[0].logprobs` beside `delta` (`openai_chunks`, server.py:11271-11296).
 - `ARENA DROP` and `HELPER` are ported senders with no call site —
   `arena_drop` (`src/cache.rs:207`) and `helper` (`src/cache.rs:230`) — because
   this standalone port carries no `KeptArena` image-unload trigger and no
@@ -133,8 +133,10 @@ Implemented routes, as registered in `src/routes.rs`:
   `par = bool(engine.batch)` at server.py:9204), so a `--batch` engine drives
   every request through the batch loop. The solo-to-batch `STOP`-promotion gate
   (`_may_go_solo`) and per-slot accounting are unit-tested (`batch::tests`);
-  the end-to-end promotion is not covered by a fake-engine integration test.
-  `stop` takes at most 4 strings (`OPENAI_MAX_STOP`).
+  and the end-to-end promotion over a fake engine is covered by
+  `src/batch_e2e.rs` (`GEN < BGEN 0 < BGEN 1`, the promoted `BGEN 1 64` wire,
+  per-slot `BT`/`BDONE` routing, and the `ERR BGEN:` park-and-retry). `stop`
+  takes at most 4 strings (`OPENAI_MAX_STOP`).
 - Admission carries a bounded wait (`ADMIT_WAIT_S = 120 s`, no oracle
   constant — this port's safety net): `run_gen` and `batch_take_control`
   return a 503 `overloaded_error` instead of blocking forever on the
