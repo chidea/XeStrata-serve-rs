@@ -908,7 +908,7 @@ async fn batch_control(
             tokio::time::timeout(CONTROL_TICK_S, engine.next_line()).await
         };
         let ev = match line {
-            Ok(Some(line)) => engine::parse_line(&line),
+            Ok(Some(line)) => engine::parse_line_lp(&line),
             Ok(None) => return Err("the engine exited".into()), // `EngineDied` (:1672-1679)
             Err(_) => {
                 // `Empty`: the 300 s `_drain_control` bound (:2585-2590).
@@ -951,6 +951,15 @@ async fn batch_control(
                 continue;
             }
         };
+        // `_pump` :1636-1637: a held `T` line is released before any non-LP line is
+        // handled (here the LP arm releases it itself, in the token's own order).
+        if !matches!(ev, Some(EngEvent::Lp(_))) {
+            if let Some(h) = held.take() {
+                out.push(h);
+                feed_sidecar(st, tx, sid, h).await;
+                let _ = tx.send(GenMsg::Progress).await;
+            }
+        }
         match ev {
             None => {} // a blank or unknown line: the drive's loop `continue`s past it
             Some(EngEvent::Token(t)) => {
@@ -2102,6 +2111,94 @@ mod tests {
     use crate::tokenizer::{BpeTokenizer, Tokenizer};
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
     use tokio::sync::Mutex;
+
+    /// `want_lp` in the `--batch` control read: the engine's `LP` line follows `T`
+    /// (`generate.cpp:15760`), so `parse_line_lp` releases the held token and no
+    /// response token is dropped when `logprobs` is requested with multiple slots.
+    #[tokio::test]
+    async fn batch_control_pairs_lp_lines_with_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-batch-lp-repro-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'INFO batch_slots=2\\nREADY 8192\\n'\nprintf 'T 104\\nLP -0.2 104:-0.2\\nT 97\\nLP -0.3 97:-0.3\\nDONE 2 5 0.5 4.0 stop\\nBADM 0 1\\n'\nsleep 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let st = Arc::new(AppState {
+            engine: Arc::new(Mutex::new(
+                Engine::spawn(script.to_str().unwrap(), &[], None, &[])
+                    .await
+                    .expect("fixture engine"),
+            )),
+            kit: Arc::new(Mutex::new(TextKit::fake())),
+            model: "fake".into(),
+            api_key: None,
+            last_request: Arc::new(Mutex::new(None)),
+            started: 0,
+            context: 8192,
+            fit_max_tokens: true,
+            tool_call_recovery: false,
+            undeclared_tool_calls: "text".into(),
+            version: None,
+            info: Arc::new(std::sync::Mutex::new(serde_json::Map::new())),
+            busy: Arc::new(AtomicBool::new(false)),
+            last_prompt: Arc::new(AtomicI64::new(0)),
+            stop_ids: Vec::new(),
+            live_read: Arc::new(AtomicI64::new(0)),
+            live_total: Arc::new(AtomicI64::new(0)),
+            live_generated: Arc::new(AtomicI64::new(0)),
+            live_first_ms: Arc::new(AtomicI64::new(0)),
+            live_started_ms: Arc::new(AtomicI64::new(0)),
+            live_max_tokens: Arc::new(AtomicI64::new(0)),
+            live_prefill_bits: Arc::new(AtomicU64::new(0)),
+            vision: None,
+            text_only: None,
+            batch: Arc::new(tokio::sync::Mutex::new(
+                crate::batch::BatchState::from_info(&serde_json::Map::new()),
+            )),
+            ctl: Arc::new(tokio::sync::Mutex::new(())),
+            slot_rx: Vec::new(),
+            slot_save_path: None,
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel::<GenMsg>(64);
+        let mut out = Vec::new();
+        let mut cancel = false;
+        let mut yielded = false;
+        let mut byield_sent = None;
+        let mut reserved = None;
+        let mut yielded_legs = Vec::new();
+        let mut last = None;
+        let mut last_seq = 0;
+        let res = batch_control(
+            &st,
+            &tx,
+            &[1, 2, 3],
+            2,
+            true,
+            &mut out,
+            &mut cancel,
+            &mut yielded,
+            &mut byield_sent,
+            &mut reserved,
+            &mut yielded_legs,
+            &mut last,
+            &mut last_seq,
+            Some(true),
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(res, Ok(ControlOutcome::Done)));
+        assert_eq!(out, vec![104, 97]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `leg_keys` (server.py:2168-2174): with no `strata_grammar` the keys are the plain
     /// `sampling_keys(merged_sampling(req))`; a grammar dict gains `reply_tokens =
