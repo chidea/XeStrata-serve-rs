@@ -40,6 +40,17 @@ pub const RETENTION: usize = 100;
 /// `raw[:262144]` / `len(raw) > 262144` (server.py:7015): the record's `input` cap.
 const INPUT_CAP: usize = 262144;
 
+/// Python's `s[:n]` cuts at a code point, never mid-char; a Rust `&str[n..]`/`[..n]` slice
+/// panics when `n` lands inside a multi-byte character (the 13:35 panic: byte 262144 inside
+/// '–'). Round the cut down to a char boundary (`str::floor_char_boundary` is still unstable).
+fn cap(s: &str, n: usize) -> &str {
+    let mut i = n.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
 /// The ring: `Service.api_requests`, oldest at the front (Python's `append` + `maxlen`).
 static RING: Mutex<VecDeque<Map<String, Value>>> = Mutex::new(VecDeque::new());
 
@@ -111,7 +122,7 @@ fn begin_record(
             .cloned()
             .unwrap_or(Value::Null),
     );
-    rec.insert("input".into(), json!(raw[..INPUT_CAP.min(raw.len())]));
+    rec.insert("input".into(), json!(cap(&raw, INPUT_CAP)));
     rec.insert("input_truncated".into(), json!(raw.len() > INPUT_CAP));
     rec.insert("output".into(), json!(""));
     rec.insert("reasoning".into(), json!(""));
@@ -162,10 +173,7 @@ pub fn append_text(id: &str, name: &str, value: &str) {
             value,
         ]
         .concat();
-        rec.insert(
-            name.into(),
-            json!(combined[..INPUT_CAP.min(combined.len())]),
-        );
+        rec.insert(name.into(), json!(cap(&combined, INPUT_CAP)));
         let tkey = format!("{name}_truncated");
         let truncated =
             rec.get(&tkey).and_then(Value::as_bool).unwrap_or(false) || combined.len() > INPUT_CAP;
@@ -184,7 +192,7 @@ pub fn set_response(id: &str, status: u16, obj: &Value) {
         .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
     {
         rec.insert("http_status".into(), json!(status));
-        rec.insert("response".into(), json!(raw[..INPUT_CAP.min(raw.len())]));
+        rec.insert("response".into(), json!(cap(&raw, INPUT_CAP)));
         rec.insert("response_truncated".into(), json!(raw.len() > INPUT_CAP));
         for key in ["error", "usage", "timings"] {
             if let Some(v) = obj.get(key) {
@@ -354,6 +362,37 @@ pub async fn requests(
 mod tests {
     use super::*;
 
+    /// The global `RING` is shared across tests, so the ones that insert into it serialize.
+    static TEST_RING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The 13:35 panic: `raw[..262144]` when byte 262144 sits inside a '–' (U+2013).
+    #[test]
+    fn cap_rounds_down_to_char_boundary() {
+        // '–' at bytes 262143..262146 (the journal's exact offsets): index 262144 is
+        // mid-char, so `&s[..262144]` panics; `cap` cuts at the boundary 262143.
+        let s = "a".repeat(262143) + "\u{2013}tail";
+        assert_eq!(cap(&s, 262144), "a".repeat(262143));
+        assert_eq!(cap(&s, 2), "aa"); // n < len: plain prefix at a boundary
+        assert_eq!(cap(&s, s.len() + 7), s); // n > len: the whole string
+        assert_eq!(cap("\u{2013}x", 1), ""); // n mid leading char: round down to 0
+    }
+
+    /// The `set_response` cap has the same mid-char panic as `begin_record`/`append_text`.
+    #[test]
+    fn set_response_caps_at_char_boundary() {
+        let _guard = TEST_RING_LOCK.lock().unwrap();
+        let id = begin("/v1/chat/completions", "m", &json!({}));
+        // `dump_indent2({"text": s})` has a 13-byte prefix; '–' starts at byte
+        // 13 + 262130 = 262143, so byte 262144 lands inside it.
+        let s = "a".repeat(262130) + "\u{2013}b";
+        let raw = dump_indent2(&json!({"text": s}));
+        assert!(!raw.is_char_boundary(INPUT_CAP));
+        set_response(&id, 200, &json!({"text": s}));
+        let rec = request_records(Some(&id)).unwrap();
+        assert_eq!(rec["response"], json!(cap(&raw, INPUT_CAP)));
+        assert_eq!(rec["response_truncated"], json!(true));
+    }
+
     /// `begin_record()`' record: the exact initial key set of `begin_request()`
     /// (server.py:7012-7022), and the detail's (`_clock` dropped, :7095).
     #[test]
@@ -483,6 +522,7 @@ mod tests {
     /// The ring keeps the last 100 records (`maxlen=100`, :6006), the oldest dropping off.
     #[test]
     fn ring_retention() {
+        let _guard = TEST_RING_LOCK.lock().unwrap();
         for _ in 0..(RETENTION + 5) {
             begin("/v1/completions", "m", &json!({}));
         }
